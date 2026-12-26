@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.DS_Store
+.pytest_cache/
+results/
+logs/
+*.crt
+*.key
+devices.json
+configs/ground.yaml
+configs/agent.yaml

@@ -1,0 +1,24 @@
+listen_host: "0.0.0.0"
+listen_port: 8765
+# 真实 token 仅写入本地 configs/ground.yaml（已被 .gitignore 忽略）
+operator_token: "replace-with-operator-token"
+allowed_origins:
+  - "http://localhost:5173"
+  - "http://127.0.0.1:5173"
+# 室外或共享网络启用 wss:// 时填写
+ssl_certfile: null
+ssl_keyfile: null
+ground_packages_dir: "./algo_packages"
+devices:
+  agt-sim01: "replace-with-agent01-token"
+  agt-sim02: "replace-with-agent02-token"
+comm_config:
+  heartbeat_s: 0.5
+  rpc_timeout_ms: 1500
+  write_high: 16384
+  write_low: 4096
+  sndbuf: 16384
+  stream_sndbuf: 8192
+  freshness_ms: 800
+  margin_ms: 2
+  local_limit_ms: 100
