@@ -1,9 +1,11 @@
-"""M4 v1.2 线协议。"""
+"""M0 公共契约与 M4 v1.2 线协议。"""
 import secrets
 import time
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from .errors import ErrorCode, RejectReason
 
 AgentID = Annotated[str, StringConstraints(pattern=r"^agt-[a-z0-9_-]{2,24}$")]
 Host = AgentID | Literal["ground"]

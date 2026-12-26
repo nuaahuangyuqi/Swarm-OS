@@ -9,19 +9,37 @@ def live_main(state):
 
 
 class GroundRecovery:
-    def __init__(self, service_package):
-        self.service_package = service_package
+    def __init__(self, service_package=None, *, service_packages=None):
+        rules = service_packages if service_packages is not None else service_package
+        if isinstance(rules, dict):
+            rules = [rules]
+        self.service_packages = rules or []
+        self.service_instances = {}
         self.run = None
         self.services = {}
         self.cleaning = {}
         self.results = {}
 
+    def matches_service(self, item):
+        rules = self.service_packages
+        if callable(rules):
+            return rules(item)
+        return any(all(item.get(k) == v for k, v in rule.items()) for rule in rules)
+
     def update_services(self, name, state):
-        self.services.pop(name, None)
+        for key in list(self.service_instances):
+            if key[0] == name:
+                del self.service_instances[key]
+        runs = []
         for item in state.running_instances:
             if (item["kind"] == "service" and item["status"] == "RUNNING"
-                    and all(item.get(k) == v for k, v in self.service_package.items())):
-                self.services[name] = item["run_id"]
+                    and self.matches_service(item)):
+                self.service_instances[name, item["run_id"]] = item
+                runs.append(item["run_id"])
+        # 兼容单服务调用方的按设备视图。
+        self.services.pop(name, None)
+        if runs:
+            self.services[name] = runs[0] if len(runs) == 1 else runs
 
     def reconcile(self, name, hello, restarted):
         self.update_services(name, hello)

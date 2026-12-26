@@ -1,0 +1,333 @@
+"""组装 M2。AgentClient 负责网络与排队，本模块只处理宿主业务。"""
+import asyncio
+import logging
+import ssl
+import time
+from collections import Counter
+
+from swarm_comm.client import AgentClient
+from swarm_comm.local import LocalHost
+from swarm_comm.recovery import PendingResults
+from swarm_comm.route import Uplink
+from swarm_comm.schedule import Schedule
+from swarm_common import Ack, Command, Hello, Stream, uid
+from swarm_common.models import RunResult
+
+from .adapters.sim import SimAdapter
+from .arbitrator import MotionArbitrator
+from .config import AgentConfig
+from .packages import PackageStore
+from .supervisor import ProcessSupervisor
+
+
+class AgentDaemon:
+    def __init__(self, config: AgentConfig, adapter=None):
+        self.config = config
+        if adapter is None and (config.source_type, config.adapter_type) != ("sim", "sim"):
+            raise ValueError("当前仅内置 sim，其他设备须提供对应适配器")
+        self.adapter = adapter or SimAdapter(config.local_frame_offset)
+        self.store = PackageStore(config.packages_dir, config.builtin_primitives_dir,
+                                  self.adapter.hardware_capabilities)
+        self.schedule = Schedule()
+        self.motion = MotionArbitrator(self.schedule, self.adapter, self.store, self.event)
+        self.schedule.on_revoke = self.motion.revoked
+        self.results = PendingResults(config.agent_id)
+        self.uplink = Uplink()
+        self.local = LocalHost(config.agent_id, self.forward, self.lost, self.trace,
+                               on_telemetry=self.telemetry, on_control=self.control, on_result=self.result)
+        self.supervisor = ProcessSupervisor(self.local, self.exited)
+        self.sync = None
+        self.client = None
+        self.sequences = Counter()
+        self.local_seq = 0
+        self.queued_starts = set()
+        self.latest = None
+        self.last_status = {}
+        self.boot = uid("aboot")
+
+    @property
+    def active(self):
+        return self.schedule.active
+
+    @property
+    def epoch(self):
+        return self.motion.epoch
+
+    @property
+    def channel(self):
+        return getattr(self.client, "control", None)
+
+    def snapshot(self):
+        state = self.schedule.snapshot(self.epoch)
+        services = [self.store.packages[c["package_id"]].summary.provided_capabilities
+                    for run, c in self.schedule.configs.items()
+                    if c["kind"] == "service" and run not in self.schedule.ended_runs]
+        state.effective_capabilities = self.store.effective(services)
+        state.control_state = self.motion.state
+        state.active_motion_source = self.motion.source
+        state.device_connected = self.adapter.device_connected
+        return state
+
+    def trace(self, kind, *args):
+        if kind == "welcome":
+            self.queued_starts.clear()
+            if args[1] == "REVOKE_AND_STOP" and self.active:
+                self.schedule.revoke(self.active)
+        logging.debug("%s %s", kind, args)
+
+    def on_message(self, stage, msg):
+        # 调度消费者可能正等待上一进程退出，入队时就要能被急停取消。
+        if stage == "receive" and msg.msg_type == "run.start" and msg.run_id:
+            self.queued_starts.add(msg.run_id)
+
+    async def emergency(self, request):
+        for run in self.queued_starts:
+            if run not in self.schedule.configs:
+                self.schedule.mark_ended(run)
+        return await self.motion.emergency(request)
+
+    def event(self, code, severity, run=None):
+        if self.channel and not self.channel.closed:
+            self.channel.send("event.report", dict(event_id=uid("evt"), code=code, title=code,
+                              source=self.config.agent_id, severity=severity, run_id=run or self.active,
+                              timestamp_ms=time.time_ns() // 1_000_000), run_id=run or self.active)
+        if self.sync:
+            self.sync()
+
+    def status(self, run, status):
+        if self.last_status.get(run) == status:
+            return
+        self.last_status[run] = status
+        self.sequences[run] += 1
+        if self.channel and not self.channel.closed:
+            self.channel.send("instance.status", dict(run_id=run, host=self.config.agent_id,
+                              component_role="agent", status=status, state_seq=self.sequences[run],
+                              updated_at_ms=time.time_ns() // 1_000_000), run_id=run)
+        if status in ("FAILED", "STOPPED", "SUCCEEDED"):
+            self.last_status.pop(run, None)
+            self.sequences.pop(run, None)
+
+    def lost(self, run, tags):
+        if tags:
+            self.event("CAPABILITY_LOST", "ERROR", run)
+
+    def exited(self, run, code):
+        cfg = self.schedule.configs.get(run)
+        if not cfg:
+            return
+        self.schedule.remove(run)
+        failed = code != 0 or cfg["kind"] == "service"
+        self.status(run, "FAILED" if failed else "SUCCEEDED")
+        if self.sync:
+            self.sync()
+
+    def forward(self, msg):
+        if not self.channel or self.channel.closed:
+            return "offline"
+        return self.uplink.send(msg, self.channel, getattr(self.client, "stream_channel", None))
+
+    def sample(self, session, seq):
+        # 设备断连后沿用最后的采样序号，禁止用新时间戳掩盖冻结。
+        if self.adapter.device_connected or self.latest is None:
+            self.latest = self.adapter.sample(session, seq)
+        return self.latest.model_dump()
+
+    async def telemetry(self, msg):
+        if self.latest is None:
+            self.client.next_sample()
+        await self.local.send(msg.run_id, "telemetry.push", self.latest.model_dump(), reply_to=msg.msg_id)
+
+    async def result(self, msg):
+        result = RunResult.model_validate(msg.payload)
+        if result.reported_by != self.config.agent_id:
+            raise ValueError("结果来源不匹配")
+        self.results.add(msg.run_id, result.model_dump())
+        if self.channel and not self.channel.closed:
+            self.results.flush(self.channel)
+        await self.local.send(msg.run_id, "run.result_ack", {"status": "QUEUED"}, reply_to=msg.msg_id)
+
+    async def control(self, msg):
+        self.local_seq += 1
+        data = msg.payload
+        context = dict(run_id=msg.run_id, context_epoch=data.get("context_epoch", self.epoch),
+                       timestamp_ms=msg.timestamp_ms)
+        if msg.msg_type == "control.stream":
+            self.motion.stream(Stream(**context, seq=self.local_seq, mode=data["mode"],
+                                      frame=data["frame"], payload=data["payload"]))
+            return
+        try:
+            resume = msg.msg_type == "control.resume"
+            cmd = Command(**context, cmd_id=data["cmd_id"], cmd_seq=self.local_seq,
+                          capability="control.basic" if resume else data["capability"],
+                          action="resume" if resume else data["action"], params=data.get("params", {}),
+                          ttl_ms=data.get("ttl_ms", 1000))
+        except (KeyError, ValueError):
+            ack = Ack(cmd_id=msg.msg_id, status="REJECTED", error_code=1001)
+        else:
+            ack = await self.motion.discrete(cmd)
+        await self.local.send(msg.run_id, "control.ack", ack.wire(), reply_to=msg.msg_id)
+
+    async def start(self, cfg):
+        run = cfg["run_id"]
+        main = cfg["kind"] == "main_task"
+        role = cfg.get("component_role")
+
+        def reject(code):
+            return dict(run_id=run, status="REJECTED", error_code=code)
+
+        if run in self.schedule.ended_runs:
+            return reject(5002)
+        if run not in self.schedule.configs:
+            if not all(key in cfg for key in ("grant_control", "package_id", "version", "manifest_hash")):
+                return reject(1001)
+            if main and self.active:
+                return reject(5001)
+            if main and (not self.adapter.device_connected or self.adapter.rc_override):
+                return reject(2004 if self.adapter.rc_override else 2002)
+            if role:
+                error = self.store.check(cfg, self.snapshot().effective_capabilities)
+                if error:
+                    return reject(error)
+            if main:
+                self.adapter.takeover_seen = False
+
+        async def launch(run, role):
+            inputs = cfg.get("inputs") or {}
+            peers = cfg.get("peers", inputs.get("peers", []))
+            self.status(run, "STARTING")
+            await self.supervisor.launch(run, self.store.packages[cfg["package_id"]], inputs, peers)
+
+        def cancelled():
+            return (role and run not in self.local.clients) or (main and (
+                not self.adapter.device_connected or self.adapter.rc_override or self.adapter.takeover_seen))
+
+        new = run not in self.schedule.configs
+        try:
+            ack = await self.schedule.start(cfg, launch, cancel_check=cancelled, on_abort=self.supervisor.stop)
+        except (OSError, RuntimeError, TimeoutError):
+            self.schedule.mark_ended(run)
+            self.status(run, "FAILED")
+            return reject(5003 if main else 3003)
+        if new and ack["status"] == "READY":
+            if main:
+                self.motion.grant()
+            if role:
+                self.status(run, self.schedule.instance_status(run))
+        elif new and run in self.last_status:
+            self.status(run, "STOPPED")
+        return ack
+
+    async def stop(self, run):
+        cfg = self.schedule.configs.get(run)
+        if cfg and cfg.get("component_role"):
+            # 立即撤权，进程退出前保留 STOPPING 槽位供 Ground 对账。
+            if not self.schedule.revoke(run):
+                self.schedule.mark_ended(run)
+            self.status(run, "STOPPING")
+            if self.sync:
+                self.sync()
+            try:
+                await self.supervisor.stop(run)
+            finally:
+                # 断链取消调度时，supervisor 也可能已经强制回收了进程。
+                if run not in self.supervisor.children:
+                    self.schedule.remove(run)
+                    self.status(run, "STOPPED")
+        else:
+            self.schedule.remove(run)
+        return dict(run_id=run, status="STOPPED" if cfg else "NOT_FOUND")
+
+    async def primitive(self, body):
+        package = self.store.packages.get(body["package_id"])
+        error = None
+        if self.active or self.adapter.in_air:
+            error = 5001
+        elif package is None:
+            error = 4001
+        elif package.summary.version != body["version"]:
+            error = 4003
+        else:
+            try:
+                await self.store.activate(body["package_id"], body["capability"], body["enabled"])
+            except Exception:
+                logging.exception("原语切换失败")
+                error = 3001
+            if self.client:
+                self.client.hello.installed_packages = [s.model_dump() for s in self.store.installed]
+        ack = dict(status="REJECTED" if error else "ACCEPTED",
+                   effective_capabilities=self.snapshot().effective_capabilities)
+        if error:
+            ack["error_code"] = error
+        return ack
+
+    async def receive(self, channel, msg):
+        kind, data, run = msg.msg_type, msg.payload, msg.run_id
+        if kind in ("peer.msg", "peer.ack"):
+            return await self.local.deliver(msg)
+        if kind == "run.result_ack":
+            self.results.confirm(msg)
+            return
+        if kind == "run.start":
+            self.queued_starts.discard(run)
+        if kind in ("run.start", "run.stop"):
+            if not run or data.get("run_id") != run:
+                ack = dict(run_id=run, status="REJECTED", error_code=1001)
+            else:
+                ack = await self.start(data) if kind == "run.start" else await self.stop(run)
+            ack["context_epoch"] = self.epoch
+        elif kind == "primitive.activate":
+            ack = await self.primitive(data)
+        else:
+            raise ValueError(f"未知调度消息 {kind}")
+        if self.sync:
+            self.sync()
+        channel.send(kind + "_ack", ack, reply_to=msg.msg_id, run_id=run)
+
+    async def watch(self):
+        previous = None
+        while True:
+            ch = self.channel
+            if ch:
+                await self.motion.watchdog(time.monotonic() - ch.last_seen,
+                                           stale_stream=self.client.holding_epoch == self.epoch)
+            if self.active and self.schedule.activated and self.active in self.supervisor.children:
+                self.status(self.active, "RUNNING")
+            current = self.active, self.epoch, self.motion.state, self.adapter.device_connected
+            if current != previous and self.sync:
+                self.sync()
+                previous = current
+            await asyncio.sleep(0.025)
+
+    async def run(self):
+        c = self.config
+        await self.adapter.connect()
+        try:
+            defaults = c.default_active_primitives
+            if not defaults and any(s.is_builtin and s.package_id == "pkg.builtin.basic_motion"
+                                    for s in self.store.installed):
+                defaults = {"control.basic": "pkg.builtin.basic_motion"}
+            for tag, package in defaults.items():
+                await self.store.activate(package, tag)
+            hello = Hello(agent_id=c.agent_id, device_id=c.device_id, device_token=c.device_token,
+                          adapter_type=c.adapter_type, source_type=c.source_type, agent_boot_id=self.boot,
+                          last_ground_boot_id=None, hardware_capabilities=self.adapter.hardware_capabilities,
+                          installed_packages=[s.model_dump() for s in self.store.installed],
+                          **self.snapshot().model_dump())
+            tls = ssl.create_default_context(cafile=c.tls_ca_cert) if c.tls_ca_cert else None
+            self.client = AgentClient(c.ground_url, hello, schedule=self.schedule, config=c.comm_config,
+                                      ssl_context=tls, execute=self.motion.discrete, telemetry=self.sample,
+                                      on_message=self.on_message, on_stream=self.motion.stream,
+                                      on_emergency=self.emergency)
+            self.client.local = self.local
+            self.client.recovery = self
+            self.motion.clear_holding = self.client.clear_holding
+            async with self.local.listen():
+                try:
+                    async with asyncio.TaskGroup() as tasks:
+                        watcher = tasks.create_task(self.watch())
+                        await self.client.run()
+                        watcher.cancel()
+                finally:
+                    await self.supervisor.close()
+        finally:
+            await self.adapter.disconnect()

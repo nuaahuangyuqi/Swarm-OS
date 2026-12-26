@@ -10,3 +10,4 @@ logs/
 devices.json
 configs/ground.yaml
 configs/agent.yaml
+.vscode/

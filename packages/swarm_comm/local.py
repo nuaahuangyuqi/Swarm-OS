@@ -12,7 +12,11 @@ from .delivery import receipt, local_refusal
 
 
 class LocalHost:
-    def __init__(self, name, forward, on_lost, trace):
+    def __init__(self, name, forward, on_lost, trace, *, on_control=None,
+                 on_result=None, on_telemetry=None):
+        self.on_control = on_control
+        self.on_result = on_result
+        self.on_telemetry = on_telemetry
         self.name = name
         self.forward = forward
         self.on_lost = on_lost
@@ -28,20 +32,29 @@ class LocalHost:
             self.url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
             yield
 
-    def issue(self, run, role):
+    def issue(self, run, role, *, peers=None, kind=None):
+        if kind is None:
+            kind = "service" if role == "service" else "main_task"
+        if kind not in ("service", "main_task"):
+            raise ValueError("无效的进程包类型")
         token = secrets.token_urlsafe(32)
-        self.tokens[token] = (self.name, run, role)
-        return dict(SWARM_LOCAL_ENDPOINT=self.url, SWARM_HOST=self.name, SWARM_RUN_ID=run,
+        self.tokens[token] = (self.name, run, role, kind)
+        env = dict(SWARM_LOCAL_ENDPOINT=self.url, SWARM_HOST=self.name, SWARM_RUN_ID=run,
                     SWARM_COMPONENT_ROLE=role, SWARM_LOCAL_TOKEN=token)
+        if peers is not None:
+            env["SWARM_PEERS"] = json.dumps(list(peers))
+        return env
 
     async def handle(self, ws):
         try:
             hello = json.loads(await asyncio.wait_for(ws.recv(), 2))
             token = hello.get("token")
             run, role = hello.get("run"), hello.get("role")
-            if (self.tokens.get(token) != (hello.get("host"), run, role) or run in self.clients):
+            binding = self.tokens.get(token)
+            if (not binding or binding[:3] != (hello.get("host"), run, role) or run in self.clients):
                 self.trace("denied", run)
                 return await ws.close(1008)
+            kind = binding[3]
             del self.tokens[token]
         except (ValueError, TimeoutError, ConnectionClosed, AttributeError, TypeError):
             return await ws.close(1008)
@@ -54,19 +67,31 @@ class LocalHost:
                 if msg.sender != self.name or msg.run_id != run:
                     self.trace("wrong_binding", run)
                     return await ws.close(1008)
-                if role == "service" and msg.msg_type == "capability.publish":
+                if msg.payload.get("run_id", run) != run:
+                    return await ws.close(1008)
+                if kind == "service" and msg.msg_type.startswith("control."):
+                    await self.send(run, "control.ack", dict(cmd_id=msg.payload.get("cmd_id", msg.msg_id),
+                                    status="REJECTED", error_code=6002), reply_to=msg.msg_id)
+                elif msg.msg_type == "run.result" and self.on_result:
+                    await self.on_result(msg)
+                elif msg.msg_type == "telemetry.get" and self.on_telemetry:
+                    await self.on_telemetry(msg)
+                elif (kind == "main_task" and self.on_control and msg.msg_type in
+                      ("control.discrete", "control.stream", "control.resume")):
+                    await self.on_control(msg)
+                elif kind == "service" and msg.msg_type == "capability.publish":
                     tag = msg.payload["tag"]
                     self.latest[tag] = (run, msg.payload["value"])
                     self.trace("publish", tag, msg.payload["value"])
                     for subscriber, key in list(self.subscriptions):
                         if tag == key:
                             await self.push(subscriber, tag)
-                elif role != "service" and msg.msg_type == "capability.subscribe":
+                elif kind == "main_task" and msg.msg_type == "capability.subscribe":
                     tag = msg.payload["tag"]
                     self.subscriptions.add((run, tag))
                     self.trace("subscribe", run, tag, tag in self.latest)
                     await self.push(run, tag)
-                elif role != "service" and msg.msg_type in ("peer.msg", "peer.ack"):
+                elif kind == "main_task" and msg.msg_type in ("peer.msg", "peer.ack"):
                     refused = self.forward(msg)
                     if refused and msg.payload.get("delivery")=="RELIABLE":
                         await ws.send(local_refusal(msg,refused).model_dump_json())
@@ -86,8 +111,8 @@ class LocalHost:
                     await self.send(target, "event.report", dict(code="CAPABILITY_LOST", tags=lost))
             self.on_lost(run, lost)
 
-    async def send(self, run, kind, payload):
-        msg = Envelope(sender=self.name, target=self.name, run_id=run, msg_type=kind, payload=payload)
+    async def send(self, run, kind, payload, *, reply_to=None):
+        msg = Envelope(sender=self.name, target=self.name, run_id=run, reply_to=reply_to, msg_type=kind, payload=payload)
         await self.clients[run].send(msg.model_dump_json())
 
     async def push(self, run, tag):

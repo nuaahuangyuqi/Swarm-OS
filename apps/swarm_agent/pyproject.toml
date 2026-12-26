@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "swarm-agent"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["swarm-common", "swarm-comm", "pyyaml"]
+
+[tool.setuptools]
+packages = ["swarm_agent", "swarm_agent.adapters"]
+package-dir = {"swarm_agent" = "."}

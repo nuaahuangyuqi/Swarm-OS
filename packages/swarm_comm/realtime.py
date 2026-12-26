@@ -8,12 +8,14 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 
 class RealtimeStateStore:
-    def __init__(self, agents, token, origin):
+    def __init__(self, agents, token, origin, snapshot_provider=None):
         self.agents = agents
         self.current_main_run = None
         self.active_services = {}
         self.recent_events = deque(maxlen=500)
         self.token, self.origin = token, origin
+        self.origins = {origin} if isinstance(origin, str) else set(origin)
+        self.snapshot_provider = snapshot_provider
         self.clients = {}
         self.dropped = []
 
@@ -22,6 +24,8 @@ class RealtimeStateStore:
                 for k, node in self.agents.items()}
 
     def snapshot(self):
+        if self.snapshot_provider:
+            return self.snapshot_provider()
         agents = self.telemetry()
         for name, node in self.agents.items():
             agents[name].update(online=node.online, state=node.sync.model_dump() if node.sync else None)
@@ -46,7 +50,7 @@ class RealtimeStateStore:
 
     async def observe(self, ws: WebSocket):
         await ws.accept()
-        if ws.headers.get("origin") != self.origin:
+        if ws.headers.get("origin") not in self.origins:
             return await ws.close(1008)
         try:
             token = await asyncio.wait_for(ws.receive_text(), 2)

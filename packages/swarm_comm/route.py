@@ -48,6 +48,7 @@ class Uplink:
 class Router:
     def __init__(self, nodes, run):
         self.nodes, self.run = nodes, run
+        self.closed = False
         self.running = None
         self.guard = LinkGuard()
         self.source = defaultdict(lambda: Budget(256 * KIB, 50))
@@ -59,6 +60,7 @@ class Router:
         self.forwarded = []
 
     def close(self):
+        self.closed = True
         for timer in self.expiry.values():
             timer.cancel()
         self.expiry.clear()
@@ -70,7 +72,7 @@ class Router:
         self.counts["receipt_expired"] += 1
 
     def route(self, source, msg, stream):
-        if (not self.run or msg.run_id != self.run or msg.sender != source.name
+        if (self.closed or not self.run or msg.run_id != self.run or msg.sender != source.name
                 or source.name not in self.nodes):
             self.counts["unauthorized"] += 1
             return

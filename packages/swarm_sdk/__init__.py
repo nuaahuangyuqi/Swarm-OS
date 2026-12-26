@@ -1,0 +1,111 @@
+"""每个算法进程对应一个本机连接，只有读协程接收 WebSocket 消息。"""
+import asyncio
+import json
+import os
+from collections import Counter
+
+from websockets.asyncio.client import connect
+
+from swarm_common import Ack, Envelope, Sample, uid
+from swarm_common.models import RunResult
+
+
+class SwarmSDK:
+    def __init__(self):
+        self.endpoint = os.environ["SWARM_LOCAL_ENDPOINT"]
+        self.host = os.environ["SWARM_HOST"]
+        self.run_id = os.environ["SWARM_RUN_ID"]
+        self.role = os.environ["SWARM_COMPONENT_ROLE"]
+        self.token = os.environ.pop("SWARM_LOCAL_TOKEN")
+        self.peers = json.loads(os.environ["SWARM_PEERS"])
+        self.inputs = json.loads(os.getenv("SWARM_RUN_INPUTS", "{}"))
+        self.pending = {}
+        self.messages = asyncio.Queue()
+        self.peer_seq = Counter()
+
+    async def __aenter__(self):
+        self.ws = await connect(self.endpoint, proxy=None, compression=None)
+        try:
+            await self.ws.send(json.dumps(dict(host=self.host, run=self.run_id, role=self.role, token=self.token)))
+            if await asyncio.wait_for(self.ws.recv(), 2) != "READY":
+                raise ConnectionError("IPC 握手失败")
+        except BaseException:
+            await self.ws.close()
+            raise
+        self.reader = asyncio.create_task(self._read())
+        return self
+
+    async def __aexit__(self, *exc):
+        await self.ws.close()
+        await self.reader
+
+    async def _read(self):
+        try:
+            async for raw in self.ws:
+                msg = Envelope.model_validate_json(raw)
+                if msg.run_id != self.run_id or msg.target != self.host:
+                    raise ValueError("IPC 消息绑定不匹配")
+                pending = self.pending.get(msg.reply_to)
+                if pending and msg.msg_type == pending[0]:
+                    if not pending[1].done():
+                        pending[1].set_result(msg.payload)
+                else:
+                    self.messages.put_nowait(msg)
+        finally:
+            for _, future in self.pending.values():
+                if not future.done():
+                    future.set_exception(ConnectionError("IPC 已关闭"))
+            self.messages.put_nowait(None)
+
+    async def receive(self) -> Envelope:
+        msg = await self.messages.get()
+        if msg is None:
+            raise ConnectionError("IPC 已关闭")
+        return msg
+
+    async def _send(self, kind, payload, response=None, *, target=None):
+        msg = Envelope(sender=self.host, target=target or self.host, run_id=self.run_id,
+                       msg_type=kind, payload=payload)
+        if not response:
+            await self.ws.send(msg.model_dump_json())
+            return msg.msg_id
+        future = asyncio.get_running_loop().create_future()
+        self.pending[msg.msg_id] = response, future
+        try:
+            await self.ws.send(msg.model_dump_json())
+            return await asyncio.wait_for(future, 2)
+        finally:
+            self.pending.pop(msg.msg_id, None)
+
+    async def get_telemetry(self) -> Sample:
+        return Sample.model_validate(await self._send("telemetry.get", {}, "telemetry.push"))
+
+    async def send_discrete(self, capability, action, params, *, ttl_ms=1000) -> Ack:
+        body = dict(cmd_id=uid("cmd"), capability=capability, action=action, params=params, ttl_ms=ttl_ms)
+        return Ack.model_validate(await self._send("control.discrete", body, "control.ack"))
+
+    async def request_resume(self) -> Ack:
+        return Ack.model_validate(await self._send("control.resume", dict(cmd_id=uid("cmd")), "control.ack"))
+
+    async def send_stream(self, mode, frame, payload):
+        await self._send("control.stream", dict(mode=mode, frame=frame, payload=payload))
+
+    async def publish_capability(self, tag, value):
+        await self._send("capability.publish", dict(tag=tag, value=value))
+
+    async def subscribe_capability(self, tag):
+        await self._send("capability.subscribe", dict(tag=tag))
+
+    async def send_peer(self, target, data, *, delivery="BEST_EFFORT"):
+        body = dict(data=data, delivery=delivery)
+        if delivery == "RELIABLE":
+            if target == "broadcast":
+                raise ValueError("可靠消息须逐个指定目标")
+            self.peer_seq[target] += 1
+            body["peer_seq"] = self.peer_seq[target]
+        return await self._send("peer.msg", body, target=target)
+
+    async def report_result(self, summary, *, business_success=True, metrics=None, overlays=None):
+        result = RunResult(reported_by=self.host, summary=summary, business_success=business_success,
+                           metrics=metrics or {}, overlays=overlays or [])
+        await self._send("run.result", result.model_dump(), "run.result_ack")

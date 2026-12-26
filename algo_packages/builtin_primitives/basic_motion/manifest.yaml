@@ -1,0 +1,11 @@
+manifest_version: "1.0"
+package_id: pkg.builtin.basic_motion
+name: 基础运动
+version: "1.0.0"
+kind: primitive
+inputs:
+  spatial_type: none
+components:
+  agent:
+    entrypoint: "agent.main:main"
+    provided_capabilities: [control.basic]

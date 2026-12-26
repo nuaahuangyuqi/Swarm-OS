@@ -1,5 +1,6 @@
 """独立模拟节点，控制连接重建时重新绑定 stream，单独断流只换 stream。"""
 import asyncio
+from inspect import isawaitable
 import ssl
 import time
 
@@ -7,6 +8,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 from swarm_common import Hello, Welcome, Envelope, Command, Stream, State, Ack, Emergency, uid
+from swarm_common.models import ActivateRequest
 from .channel import Channel, periodic, serve
 from .rpc import Ledger, reject
 from .traffic import EmergencyGate
@@ -14,10 +16,14 @@ from .transport import noop, stamp_freshness, check_freshness, watchdog
 from .config import CommConfig
 
 
+class EmergencyTimeout(Exception):
+    """设备可能已执行，不能伪造确定回执。"""
+
+
 class AgentClient:
     def __init__(self, url, hello: Hello, *, execute, telemetry, config=CommConfig(),
                  ssl_context=None, on_trace=noop, on_message=noop, on_stream=noop,
-                 on_emergency=noop, supports_reason=True):
+                 on_emergency=noop, supports_reason=True, schedule=None):
         self.url = self.stream_url = url.rstrip("/")
         self.hello, self.name = hello, hello.agent_id
         self.state = State(**hello.model_dump(include=set(State.model_fields)))
@@ -26,7 +32,11 @@ class AgentClient:
         self.trace, self.log = on_trace, on_message
         self.on_stream, self.on_emergency = on_stream, on_emergency
         self.supports_reason = supports_reason
+        # M2 显式传入与调度处理器共享的 Schedule，旧 M4 客户端没有激活协议。
+        self.schedule = schedule
         self.recovery = self.local = None
+        if schedule is not None and schedule.on_revoke is None:
+            schedule.on_revoke = self._on_revoke
         self.compression = "deflate"
         self.session = uid("sample")
         self.seq = self.state_seq = self.received_seq = 0
@@ -40,6 +50,32 @@ class AgentClient:
         if self.recovery:
             return self.recovery.active, self.recovery.epoch
         return self.state.active_run_id, self.state.context_epoch
+
+    def _on_revoke(self, run_id):
+        active, epoch = self.context
+        if active != run_id:
+            return
+        if self.recovery:
+            self.recovery.active = None
+            # 兼容 active 的 setter 已经推进 epoch 的恢复对象。
+            if self.recovery.epoch == epoch:
+                self.recovery.epoch += 1
+        else:
+            self.state.active_run_id = None
+            self.state.active_motion_source = None
+            self.state.control_state = "IDLE"
+            self.state.context_epoch += 1
+
+    def can_control(self, run_id):
+        return self.schedule is None or (self.schedule.active == run_id and self.schedule.activated)
+
+    def clear_holding(self, run_id, epoch):
+        if not run_id or self.context != (run_id, epoch) or self.holding_epoch != epoch:
+            return False
+        self.holding_epoch = None
+        if self.sync:
+            self.sync()
+        return True
 
     def connect(self, url, **options):
         if self.ssl_context is not None:
@@ -81,7 +117,8 @@ class AgentClient:
                         if msg.msg_type != "control.stream":
                             raise ValueError("下行帧类型错误")
                         run, epoch = self.context
-                        if (msg.run_id != run or msg.payload["run_id"] != run
+                        if (not self.can_control(run)
+                                or msg.run_id != run or msg.payload["run_id"] != run
                                 or msg.payload.get("context_epoch") != epoch):
                             self.trace("stream.context_reject", msg.msg_id)
                             return
@@ -116,6 +153,8 @@ class AgentClient:
             active, epoch = self.context
             if ch is not self.control or ch.closed or not active or msg.run_id != active or cmd.run_id != active:
                 return reject(cmd, 6001)
+            if not self.can_control(active):
+                return reject(cmd, 5002)
             if cmd.context_epoch != epoch:
                 return reject(cmd, 6005, "CONTEXT_EPOCH_MISMATCH")
 
@@ -135,6 +174,7 @@ class AgentClient:
                 reply_to=msg.msg_id, run_id=msg.run_id)
 
     async def emergency(self, ch, gate, msg, received):
+        result = None
         payload = Emergency.model_validate(msg.payload)
         reason = gate.check(payload, *self.context, received, commit=False)
         if reason == "accepted":
@@ -143,19 +183,47 @@ class AgentClient:
                 return
             reason = gate.check(payload, *self.context, received)
             if reason == "accepted":
-                self.on_emergency(payload)
+                if self.schedule and self.schedule.starting:
+                    self.schedule.mark_ended(self.schedule.starting)
+                try:
+                    result = self.on_emergency(payload)
+                    if isawaitable(result):
+                        result = await result
+                except EmergencyTimeout:
+                    self.trace("urgent", payload.cmd_id, self.context[0], "TIMEOUT_UNKNOWN")
+                    return
+                if result is False or (isinstance(result, Ack) and result.status == "REJECTED"):
+                    reason = "rejected"
         accepted = reason == "accepted"
         self.trace("urgent", payload.cmd_id, self.context[0], reason)
         reasons = {"epoch": "CONTEXT_EPOCH_MISMATCH", "sequence": "STALE_SEQUENCE",
                    "ttl": "TTL_EXPIRED"}
-        ack = Ack(cmd_id=payload.cmd_id, status="ACCEPTED" if accepted else "REJECTED",
-                  reason=reasons.get(reason), message=reason, error_code=None if accepted else 6005)
+        if isinstance(result, Ack):
+            ack = result
+        else:
+            ack = Ack(cmd_id=payload.cmd_id, status="ACCEPTED" if accepted else "REJECTED",
+                      reason=reasons.get(reason), message=reason,
+                      error_code=6005 if not accepted and result is None else None)
         ch.send("control.emergency_ack", ack.wire(supports_reason=self.supports_reason), reply_to=msg.msg_id, run_id=msg.run_id)
 
     async def run(self):
         await self.connect_loop()
 
     async def handle_other(self, ch, msg):
+        if self.schedule and msg.msg_type == "run.activate":
+            request = ActivateRequest.model_validate(msg.payload)
+            active, epoch = self.context
+            if msg.run_id != request.run_id or request.run_id != active:
+                ack = dict(run_id=request.run_id, status="REJECTED", error_code=5002)
+            elif request.context_epoch != epoch:
+                ack = dict(run_id=active, status="REJECTED", error_code=6005,
+                           reason="CONTEXT_EPOCH_MISMATCH")
+            else:
+                ack = self.schedule.activate(active)
+            ch.send("run.activate_ack", ack, reply_to=msg.msg_id, run_id=msg.run_id)
+            if ack["status"] == "ACTIVATED" and self.sync:
+                self.sync()
+            return
         if self.recovery:
             return await self.recovery.receive(ch, msg)
         if self.local and msg.msg_type in ("peer.msg", "peer.ack"):
@@ -167,8 +235,9 @@ class AgentClient:
         while True:
             try:
                 async with self.connect(self.url + "/ws/control") as ws:
-                    if self.recovery:
-                        self.hello = self.hello.model_copy(update=self.recovery.snapshot().model_dump())
+                    if self.recovery or self.schedule:
+                        state = self.recovery.snapshot() if self.recovery else self.state
+                        self.hello = self.hello.model_copy(update=state.model_dump())
                     hello = Envelope(sender=self.name, target="ground", msg_type="agent.hello",
                                      payload=self.hello.model_dump())
                     await ws.send(hello.model_dump_json())
@@ -209,17 +278,30 @@ class AgentClient:
                             await asyncio.sleep(1)
                         await periodic(1, sync)
 
+                    pending = asyncio.Queue()
+
+                    async def dispatch():
+                        while True:
+                            await self.handle_other(ch, await pending.get())
+
                     async with asyncio.TaskGroup() as jobs:
                         async def receive(msg):
                             if msg.msg_type == "control.emergency":
                                 jobs.create_task(self.emergency(ch, gate, msg, time.monotonic()))
                             elif msg.msg_type == "control.discrete":
                                 jobs.create_task(self.command(ch, msg, time.monotonic()))
+                            elif msg.msg_type in ("run.start", "run.stop", "run.activate", "primitive.activate"):
+                                # 立即失效，耗时的进程回收仍按队列顺序执行。
+                                if (msg.msg_type == "run.stop" and self.schedule and msg.run_id
+                                        and msg.run_id == msg.payload.get("run_id")):
+                                    if not self.schedule.revoke(msg.run_id):
+                                        self.schedule.mark_ended(msg.run_id)
+                                pending.put_nowait(msg)
                             else:
                                 await self.handle_other(ch, msg)
 
                         try:
-                            tasks = [periodic(ack.heartbeat_interval_ms / 1000, ch.ping),
+                            tasks = [dispatch(), periodic(ack.heartbeat_interval_ms / 1000, ch.ping),
                                      snapshots(), self.streams(ack.link_session_id)]
                             if self.recovery:
                                 tasks.append(periodic(0.25, lambda: self.recovery.results.flush(ch)))

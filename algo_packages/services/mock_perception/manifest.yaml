@@ -1,0 +1,12 @@
+manifest_version: "1.0"
+package_id: pkg.mock.perception
+name: 仿真感知
+version: "1.0.0"
+kind: service
+inputs:
+  spatial_type: none
+components:
+  agent:
+    entrypoint: "agent.main:main"
+    required_capabilities: [telemetry.pose]
+    provided_capabilities: [vision.target]
