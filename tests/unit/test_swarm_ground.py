@@ -1,0 +1,112 @@
+import asyncio
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from fastapi import WebSocketDisconnect
+
+from swarm_common import State
+from swarm_ground.config import load_config
+from swarm_ground.daemon import GroundDaemon
+from swarm_ground.preflight import GroundError, preflight
+
+ROOT = Path(__file__).resolve().parents[2]
+NAME = "agt-sim01"
+
+
+@pytest.fixture
+def ground():
+    return GroundDaemon(load_config(ROOT / "configs/ground.example.yaml"))
+
+
+def view():
+    return dict(agent_online=True, device_connected=True, conflict=False, reconciling=False,
+                telemetry_freshness="FRESH", telemetry={"rc_override": False}, installed_packages=[],
+                effective_capabilities=["control.basic", "telemetry.pose"])
+
+
+@pytest.mark.parametrize("field,value,code", [
+    ("agent_online", False, 2001), ("device_connected", False, 2002), ("conflict", True, 2003),
+    ("reconciling", True, 2003), ("telemetry_freshness", "STALE", 2002),
+    ("telemetry", {"rc_override": True}, 2004), ("effective_capabilities", [], 3001)])
+def test_readiness(ground, field, value, code):
+    data = dict(view(), **{field: value})
+    with pytest.raises(GroundError) as error:
+        preflight(ground.registry, {NAME: data}, "pkg.mock.central", [NAME])
+    assert error.value.body["error_code"] == code
+    assert not ground.scheduler.active_services and ground.scheduler.current_main_run is None
+
+
+def test_registry_hashes_and_inputs(ground):
+    reg = ground.registry
+    assert reg.providers("vision.target")[0].manifest.kind == "service"
+    assert reg.providers("control.basic")[0].manifest.kind == "primitive"
+    name = "pkg.mock.hybrid"
+    pkg = reg.packages[name]
+    assert set(pkg.component_hashes) == {"ground", "agent"}
+    data = view()
+
+    def check(**inputs):
+        return preflight(reg, {NAME: data}, name, [NAME], inputs)
+
+    with pytest.raises(GroundError) as error:
+        check()
+    assert error.value.body["error_code"] == 4002
+    item = dict(pkg.identity(), components=["agent"])
+    for change in (dict(version="0"), dict(manifest_hash="bad"), dict(component_hashes={"agent": "bad"})):
+        data["installed_packages"] = [dict(item, **change)]
+        with pytest.raises(GroundError) as error:
+            check()
+        assert error.value.body["error_code"] == 4003
+    data["installed_packages"] = [item]
+    with pytest.raises(GroundError) as error:
+        check(spatial=dict(type="point", frame="LOCAL_ENU", points=[]))
+    assert error.value.body["error_code"] == 1002
+    with pytest.raises(GroundError) as error:
+        check(params=[])
+    assert error.value.body["error_code"] == 1001
+    assert check(params={"height": 3})[0].params == {"height": 3}
+
+
+@pytest.mark.parametrize("ack", [True, False])
+def test_only_clean_sync_unlocks(ground, ack):
+    link = ground.link
+    node = ground.server.nodes[NAME]
+    ch = Mock()
+    link.state.cleaning[NAME] = dict(run="r", ack=False, request="stop", sent=0)
+    if ack:
+        link.state.stop_ack(NAME, Mock(run_id="r", reply_to="stop", payload={"status": "STOPPED"}))
+    assert NAME in link.state.cleaning
+    state = State(context_epoch=2, control_state="ACTIVE", active_run_id="r",
+                  active_motion_source=None, device_connected=True, effective_capabilities=[], running_instances=[])
+    link.sync(node, ch, state)
+    assert NAME in link.state.cleaning
+    state.active_run_id = None
+    for status in ("STARTING", "RUNNING", "STOPPING"):
+        state.running_instances = [dict(kind="main_task", status=status, run_id="r")]
+        link.sync(node, ch, state)
+        assert NAME in link.state.cleaning
+    state.running_instances = []
+    link.sync(node, ch, state)
+    assert NAME not in link.state.cleaning
+
+
+def test_bearer_and_origins(ground):
+    async def scenario():
+        for token, status in [("", 401), ("Bearer invalid", 401), ("Bearer " + ground.config.operator_token, 200)]:
+            send = AsyncMock()
+            scope = dict(type="http", http_version="1.1", method="GET", scheme="http", path="/api/state",
+                         headers=[(b"authorization", token.encode())], query_string=b"")
+            await ground.app(scope, AsyncMock(), send)
+            assert send.await_args_list[0].args[0]["status"] == status
+        for origin in [*ground.config.allowed_origins, "bad"]:
+            ws = AsyncMock(headers={"origin": origin})
+            ws.receive_text.return_value = ground.config.operator_token
+            ws.send_json.side_effect = WebSocketDisconnect()
+            await ground.store.observe(ws)
+            if origin == "bad":
+                ws.close.assert_awaited_once_with(1008)
+            else:
+                assert ws.send_json.await_args.args[0]["msg_type"] == "ui.snapshot"
+
+    asyncio.run(scenario())

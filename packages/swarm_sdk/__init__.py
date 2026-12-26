@@ -77,18 +77,18 @@ class SwarmSDK:
         finally:
             self.pending.pop(msg.msg_id, None)
 
-    async def get_telemetry(self) -> Sample:
-        return Sample.model_validate(await self._send("telemetry.get", {}, "telemetry.push"))
+    async def get_telemetry(self, *, target=None) -> Sample:
+        return Sample.model_validate(await self._send("telemetry.get", {}, "telemetry.push", target=target))
 
-    async def send_discrete(self, capability, action, params, *, ttl_ms=1000) -> Ack:
+    async def send_discrete(self, capability, action, params, *, ttl_ms=1000, target=None) -> Ack:
         body = dict(cmd_id=uid("cmd"), capability=capability, action=action, params=params, ttl_ms=ttl_ms)
-        return Ack.model_validate(await self._send("control.discrete", body, "control.ack"))
+        return Ack.model_validate(await self._send("control.discrete", body, "control.ack", target=target))
 
-    async def request_resume(self) -> Ack:
-        return Ack.model_validate(await self._send("control.resume", dict(cmd_id=uid("cmd")), "control.ack"))
+    async def request_resume(self, *, target=None) -> Ack:
+        return Ack.model_validate(await self._send("control.resume", dict(cmd_id=uid("cmd")), "control.ack", target=target))
 
-    async def send_stream(self, mode, frame, payload):
-        await self._send("control.stream", dict(mode=mode, frame=frame, payload=payload))
+    async def send_stream(self, mode, frame, payload, *, target=None):
+        await self._send("control.stream", dict(mode=mode, frame=frame, payload=payload), target=target)
 
     async def publish_capability(self, tag, value):
         await self._send("capability.publish", dict(tag=tag, value=value))
