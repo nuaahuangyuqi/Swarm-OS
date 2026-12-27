@@ -29,6 +29,9 @@ export function useGround(config: Config) {
       try {
         const data = await api.state()
         if (current !== sequence || disposed) return
+        for (const id of Object.keys(tracks.current)) {
+          if (!data.agents[id]) delete tracks.current[id]
+        }
         setState((previous) => {
           // REST 往返期间可能已有更新的遥测到达。
           for (const [id, a] of Object.entries(data.agents)) {
@@ -141,6 +144,7 @@ export function useGround(config: Config) {
   const resume = (id: string) => perform(api.resume(id), id)
   return {
     api,
+    url: config.url,
     state,
     run,
     agents: Object.values(state.agents),

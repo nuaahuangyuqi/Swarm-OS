@@ -1,0 +1,98 @@
+.network {
+  position:absolute; inset:48px 0 0 52px; display:grid; grid-template-columns:minmax(0,1fr);
+  background:var(--bg); z-index:3; font-size:12px;
+}
+main:has(.network) .map-host {visibility:hidden}
+.alarm~.network {top:94px}
+.net-list,.topology {display:flex;flex-direction:column;min-height:0;overflow:hidden}
+.net-bar {
+  display:flex;align-items:center;gap:8px;padding:9px 16px;overflow:auto;flex:none;
+  background:var(--sidebar);border-bottom:1px solid var(--line);white-space:nowrap
+}
+.net-bar strong {font-size:14px;margin-right:4px}
+.network button {padding:6px 10px}
+.network .bad {color:var(--red)}
+.filters {display:flex;gap:2px;margin-left:auto;border-radius:99px;padding:3px;background:var(--content)}
+.filters button {padding:4px 11px;border-radius:99px;color:var(--muted);background:transparent}
+.filters button[aria-pressed=true] {background:var(--card);color:var(--text);box-shadow:0 1px 3px rgba(0,0,0,.09)}
+.badge,.statuses span {
+  display:inline-flex;align-items:center;padding:2px 8px;border-radius:99px;
+  background:color-mix(in srgb,currentColor 10%,transparent);line-height:1.6;font-weight:500
+}
+.table-scroll {overflow:auto;padding:8px 16px}
+.network table {width:100%;border-collapse:collapse;text-align:left;white-space:nowrap}
+.network th {position:sticky;top:-8px;color:var(--muted);background:var(--bg);font-weight:500;z-index:1}
+.network th,.network td {padding:9px 12px;border-bottom:1px solid var(--line)}
+.statuses span+span {margin-left:6px}
+.network td button {background:none;padding:5px 8px}
+.network td small {margin:2px 0;max-width:200px;overflow:hidden;text-overflow:ellipsis}
+.network tbody tr {cursor:pointer;transition:background .15s}
+.network tbody tr:hover {background:var(--fill)}
+.network tr[aria-selected=true] {background:color-mix(in srgb,var(--accent) 10%,transparent)}
+.splitter {
+  cursor:row-resize;touch-action:none;display:grid;place-items:center;
+  background:var(--sidebar);border-block:1px solid var(--line)
+}
+.splitter::before {
+  content:'';width:40px;height:4px;border-radius:4px;background:color-mix(in srgb,var(--muted) 45%,transparent);
+  transition:width .15s,background .15s
+}
+.splitter:is(:hover,:active)::before {background:var(--accent);width:64px}
+
+/* 网图工具悬浮，画布占满整个下半区。 */
+.topology {position:relative}
+.topo-caption,.topo-tools {position:absolute;top:12px;z-index:1;display:flex;align-items:center;gap:8px}
+.topo-caption {left:16px;pointer-events:none}
+.topo-caption .glass,.topo-tools {box-shadow:0 5px 20px rgba(0,0,0,.09)}
+.topo-caption .glass {position:static;display:flex;align-items:center;gap:10px;padding:7px 12px;border-radius:99px}
+.legend span {display:flex;align-items:center;gap:5px;color:var(--muted)}
+.legend i {width:8px;height:8px;background:currentColor;border-radius:50%}
+.legend .peer-line {width:14px;height:0;border-top:2px dashed var(--accent);border-radius:0}
+.topo-tools {right:16px;padding:4px;gap:3px;border-radius:13px;max-width:calc(100% - 32px);overflow:auto}
+.topo-tools button {background:transparent;padding:5px 9px}
+.topo-tools .expand {background:var(--content)}
+.tool-divider {height:16px;border-left:1px solid var(--line);margin:0 3px}
+.graph {flex:1;position:relative;min-height:0;overflow:hidden}
+.graph canvas {position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:grab}
+.graph canvas:active {cursor:grabbing}
+.diagnostic {padding:14px;max-height:calc(100% - 12px);max-width:calc(100% - 16px);overflow:auto;overflow-wrap:anywhere}
+.diagnostic .row {margin-top:10px;flex-wrap:wrap}
+.diagnostic .dismiss {float:right;padding:0 6px}
+.hover-card {width:242px;pointer-events:none;z-index:2;max-height:min(154px,calc(100% - 8px))}
+.pinned {right:16px;bottom:16px;width:290px}
+
+/* 设备配置 */
+.device-shade {position:absolute;inset:0;display:grid;place-items:center;background:rgba(0,0,0,.45);z-index:4}
+.device-form {width:min(484px,96%);padding:0 20px;overflow:auto;max-height:96%;font-size:13px;background:var(--card)}
+.device-form h2,.device-actions {margin:0 -20px;padding:12px 20px}
+.device-form h2 {border-bottom:1px solid var(--line);margin-bottom:16px;font-size:14px}
+.device-actions {border-top:1px solid var(--line);background:var(--sidebar)}
+.device-actions [role=status] {margin-right:auto;font-size:12px}
+.device-form input,.device-form select {background:var(--bg);border:1px solid var(--line);outline-color:var(--accent)}
+.device-fields {display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.device-fields label {margin:0;min-width:0}
+.device-fields select {display:block;width:100%;margin-top:5px}
+.device-form pre {background:var(--bg);padding:12px;border-radius:10px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;user-select:all}
+.device-form small {margin-bottom:16px}
+
+@media(max-width:1230px) {
+  .topo-title .muted {display:none}
+}
+@media(max-width:980px) {
+  .net-bar {gap:5px;padding:6px;flex-wrap:wrap;max-height:50%}
+  .net-bar strong {font-size:13px}
+  .net-bar .badge {display:none}
+  .topo-caption .legend {display:none}
+  .network button {padding:5px 7px}
+}
+@media(max-width:640px) {
+  .net-bar strong {display:none}
+  .filters {margin-left:0}
+  .topo-caption {top:6px;left:8px}
+  .topo-caption .topo-title {padding:3px 9px}
+  .topo-tools {top:38px;right:8px;max-width:calc(100% - 16px)}
+}
+@media(min-width:440px) and (max-width:640px) {
+  .topo-caption .legend {display:flex;gap:6px;font-size:11px;padding:4px 8px}
+  .legend span {gap:3px}
+}

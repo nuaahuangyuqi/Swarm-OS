@@ -2,9 +2,12 @@
 import asyncio
 import time
 from collections import Counter
+from contextlib import suppress
 
+from fastapi import WebSocketDisconnect
 from swarm_common import Command, Emergency, Envelope, uid
 from swarm_comm.recovery import GroundRecovery, live_main
+from swarm_comm.transport import noop
 
 from .preflight import GroundError
 
@@ -17,6 +20,8 @@ class GroundLink:
     def __init__(self, server, registry, store):
         self.server = server
         self.nodes = server.nodes
+        self.metadata = {}
+        self.trace = next((node.trace for node in self.nodes.values()), noop)
         self.store = store
         self.state = GroundRecovery(service_packages=registry.valid_service)
         self.pending = {}
@@ -26,13 +31,40 @@ class GroundLink:
         self.emergency_seq = Counter()
         self.scheduler = None
 
+    def register(self, name, token, metadata):
+        if name in self.nodes:
+            raise GroundError(1001, "代理 ID 已登记", agent_id=name)
+        node = self.server.session_class(name, token, self.server.config)
+        node.trace = self.trace
+        self.nodes[name] = node
+        self.metadata[name] = metadata
+
+    async def disconnect(self, node, *, remove=False):
+        # 首次 await 前解除旧通道引用，避免重连覆盖或旧回调写入新会话。
+        channels = [ch for ch in (node.control, node.stream) if ch and not ch.closed]
+        node.control = node.stream = None
+        for ch in channels:
+            ch.close()
+        if remove:
+            name = node.name
+            for cache in (self.nodes, self.installed, self.identity, self.last_seen, self.metadata,
+                          self.emergency_seq, self.state.services):
+                cache.pop(name, None)
+            for key in list(self.state.service_instances):
+                if key[0] == name:
+                    del self.state.service_instances[key]
+        for ch in channels:
+            with suppress(WebSocketDisconnect, OSError):
+                await ch.socket.close(1000)
+
     def views(self):
         result = {}
         for name, node in self.nodes.items():
             state = node.sync.model_dump() if node.sync else dict(
                 active_run_id=None, control_state="IDLE", running_instances=[],
                 effective_capabilities=[], device_connected=False)
-            result[name] = dict(state, **self.identity.get(name, {}), agent_id=name, context_epoch=node.epoch,
+            identity = self.metadata.get(name, {}) | self.identity.get(name, {})
+            result[name] = dict(state, **identity, agent_id=name, context_epoch=node.epoch,
                                 agent_online=node.online, telemetry=node.latest,
                                 telemetry_freshness="FRESH" if node.fresh else "STALE",
                                 reconciling=name in self.state.cleaning, conflict=node.conflict,

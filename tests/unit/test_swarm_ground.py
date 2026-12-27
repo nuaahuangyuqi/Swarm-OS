@@ -110,3 +110,29 @@ def test_bearer_and_origins(ground):
                 assert ws.send_json.await_args.args[0]["msg_type"] == "ui.snapshot"
 
     asyncio.run(scenario())
+
+
+def test_device_metadata_and_session_cleanup(ground):
+    link = ground.link
+    name = "agt-new"
+    link.register(name, "private-key", dict(device_id="planned", endpoint="lab"))
+    node = ground.server.nodes[name]
+    assert node.trace is ground.server.nodes[NAME].trace
+    assert link.views()[name]["device_id"] == "planned"
+    link.identity[name] = dict(device_id="reported")
+    link.installed[name], link.last_seen[name] = [], 123
+    assert link.views()[name]["device_id"] == "reported"
+    assert link.views()[name]["endpoint"] == "lab"
+    assert name not in ground.config.devices
+    asyncio.run(link.disconnect(node, remove=True))
+    for cache in (link.nodes, link.identity, link.installed, link.metadata, link.last_seen):
+        assert name not in cache
+    assert name not in ground.store.telemetry()
+
+
+@pytest.mark.parametrize("status,busy", [("STARTING", True), ("RUNNING", True), ("STOPPING", True),
+                                         ("STOPPED", False), ("FAILED", False), ("SUCCEEDED", False)])
+def test_device_participation(ground, status, busy):
+    ground.scheduler.current_main_run = Mock(status=status, participants={NAME: object()})
+    assert ground.scheduler.uses_device(NAME) is busy
+    assert not ground.scheduler.uses_device("agt-other")

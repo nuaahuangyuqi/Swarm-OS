@@ -55,12 +55,10 @@ export default function TopBar({
   const all = (action: 'land' | 'hold') => Promise.all(online.map((a) => g.emergency(a.agent_id, action)))
   return (
     <>
-      <header className="glass">
+      <header>
         <div className="row">
           <strong className="brand">
-            <svg width="23" height="23" viewBox="0 0 24 24" fill="currentColor">
-              <path d="M12 1 18 11 12 8 6 11ZM5 11 11 21 5 18 0 21ZM19 11 24 21 19 18 13 21Z" />
-            </svg>
+            <span>S</span>
             SwarmOS
           </strong>
           <button className={'pill ' + (g.ready ? 'good' : 'amber')} onClick={() => setOpen(!open)}>
@@ -70,7 +68,7 @@ export default function TopBar({
             {online.length} / {g.agents.length} 在线
           </span>
         </div>
-        <button className="pill task" onClick={mission}>
+        <button className="pill task" data-status={g.run?.status} onClick={mission}>
           {g.run ? g.run.package_id + ' · ' + g.run.status : '主任务 · 空闲'} ›
         </button>
         <div className="row">
@@ -127,7 +125,7 @@ export default function TopBar({
       {!!g.warning.length && (
         <div className="alarm" role="alert">
           TIMEOUT_UNKNOWN · {g.warning.join('、')} 结果未知，禁止自动换 ID 重试，请人工核对遥测
-          <button onClick={g.clearWarning} style={{ marginLeft: 12, padding: '4px 10px', background: 'white', color: '#a61b30' }}>
+          <button onClick={g.clearWarning}>
             我已核对遥测
           </button>
         </div>

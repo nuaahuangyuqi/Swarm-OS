@@ -5,6 +5,7 @@ import { adaptScene, poseOf } from './map/adaptScene'
 import MapSurface, { makeRegistry } from './map/MapSurface'
 import type { Basemap, CameraInfo, Geometry, ViewMode } from './map/types'
 import TopBar from './components/TopBar'
+import NetworkWorkspace from './components/NetworkWorkspace'
 import FleetDock from './components/FleetDock'
 import AgentInspector from './components/AgentInspector'
 import MissionDrawer from './components/MissionDrawer'
@@ -12,8 +13,14 @@ import ServicesDrawer from './components/ServicesDrawer'
 import EventsDrawer from './components/EventsDrawer'
 import { Drawing, useDrawing } from './components/Drawing'
 
-const panels = ['任务中心','服务与算法包','事件日志']
-const icons = ['M5 4h14v16H5z M8 9l2 2 5-5 M9 15h6','M12 2 2 7l10 5 10-5z M2 12l10 5 10-5 M2 17l10 5 10-5','M3 6h18M3 12h4l2-3 4 7 3-4h5M3 19h18']
+const panels = ['任务中心','服务与算法包','事件日志','组网']
+const railLabels = ['任务','包库','日志','组网']
+const icons = [
+  'M5 3l14 9-14 9z',
+  'M12 2l9 5-9 5-9-5z M3 12l9 5 9-5 M3 17l9 5 9-5',
+  'M3 12h4l3-8 4 16 3-8h4',
+  'M10.8 7.2 6.2 15.8M13.2 7.2l4.6 8.6M7.5 18h9',
+]
 export default function App({config,connect}:{config:Config;connect:(c:Config)=>void}) {
   const g = useGround(config), d = useDrawing()
   const [registry] = useState(makeRegistry)
@@ -22,6 +29,7 @@ export default function App({config,connect}:{config:Config;connect:(c:Config)=>
   const [theme,setTheme] = useState<'dark'|'light'>('dark')
   const [camera,setCamera] = useState<CameraInfo>()
   const [drawer,open] = useState(-1)
+  const network = drawer===3
   const [board,setBoard] = useState(false)
   const [pkg,setPkg] = useState('')
   const [members,setMembers] = useState<string[]>([])
@@ -36,6 +44,7 @@ export default function App({config,connect}:{config:Config;connect:(c:Config)=>
   const ids = members.filter(id=>agents[id] && eligible(agents[id]))
   function panel(i:number) {
     setFocus(false); open(i); setMenu(undefined)
+    if (i===3) { setSelected(null); setFollow(null); d.cancel() }
     if (i===0) setBoard(running(g.run))
   }
   function toggle(id:string) {
@@ -45,6 +54,7 @@ export default function App({config,connect}:{config:Config;connect:(c:Config)=>
   function select(id:string|null) {
     setSelected(id); setMenu(undefined); setFollow(null)
     if (!id) return
+    if (network) open(-1)
     setFocus(false)
     const pose = poseOf(agents[id]?.telemetry)
     if (pose) registry.active?.flyTo(pose)
@@ -59,18 +69,19 @@ export default function App({config,connect}:{config:Config;connect:(c:Config)=>
     if (returnToTask) { panel(0); setBoard(false) }
   }
   const switchMode = ()=>setMode(mode==='3d'?'2d':'3d')
-  const toggleFocus = ()=>setFocus(!focus)
+  const toggleFocus = ()=>{ if (network) open(-1); setFocus(!focus) }
   const commands = [
-    ...panels.map((name,i)=>({name,key:String(i+1),run:()=>panel(i)})),
+    ...panels.map((name,i)=>({name,key:String(i+1),run:()=>panel(i===3 && network?-1:i)})),
     {name:'定位机队',key:'f',run:fit},{name:'专注地图',key:' ',run:toggleFocus},
     {name:'切换 3D / 2D',key:'',run:switchMode},{name:'标绘作业区',key:'',run:()=>draw()},
     ...g.agents.map(a=>({name:'检视 '+a.agent_id,key:'',run:()=>select(a.agent_id)}))
   ]
   useEffect(()=>{
     function key(e:KeyboardEvent) {
-      if (e.repeat || e.isComposing) return
+      if (e.repeat || e.isComposing || document.querySelector('[role="dialog"]')) return
       if (e.key==='Escape') {
         if (palette) show(false)
+        else if (network) open(-1)
         else if (menu) setMenu(undefined)
         else if (d.draft) end(false)
         else if (focus) setFocus(false)
@@ -104,11 +115,20 @@ export default function App({config,connect}:{config:Config;connect:(c:Config)=>
     <TopBar g={g} config={config} connect={connect} theme={theme} toggleTheme={()=>setTheme(theme==='dark'?'light':'dark')}
       mission={()=>{panel(0);setBoard(!!g.run)}}/>
     {!focus && <>
-      <nav className="glass">{panels.map((name,i)=><button key={name} title={name+' · '+(i+1)} aria-label={name}
+      <nav aria-label="工作区">{panels.map((name,i)=><button key={name} title={name+' · '+(i+1)} aria-label={name}
         aria-pressed={drawer===i} onClick={()=>panel(drawer===i?-1:i)}>
-        <svg viewBox="0 0 24 24"><path d={icons[i]}/></svg></button>)}
+        <svg viewBox="0 0 24 24">
+          <path d={icons[i]}/>
+          {i===3 && <><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="18" r="2.5"/><circle cx="19" cy="18" r="2.5"/></>}
+        </svg>
+        <span>{railLabels[i]}</span>
+      </button>)}
         <button title="预留扩展槽位" disabled>＋</button></nav>
-      {drawer>=0 && <aside className="glass left">
+      {network && <NetworkWorkspace g={g} back={id=>{
+        open(-1)
+        if (id) select(id)
+      }}/>}
+      {drawer>=0 && !network && <aside className="glass left">
         <h2>{panels[drawer]}<button onClick={()=>open(-1)}>×</button></h2>
         {drawer===0 && <MissionDrawer {...{g,board,setBoard,ids,toggle,pkg,setPkg}} saved={d.saved} draw={t=>draw(t,true)}/>}
         {drawer===1 && <ServicesDrawer g={g}/>}
@@ -119,7 +139,7 @@ export default function App({config,connect}:{config:Config;connect:(c:Config)=>
         <AgentInspector key={selected} g={g} a={agent} following={follow===selected} follow={()=>setFollow(follow?null:selected)}
           compose={()=>{setMembers([agent.agent_id]);panel(0);setBoard(false)}}/>
       </aside>}
-      {!agent && <div className="maptools glass">
+      {!network && !agent && <div className="maptools glass">
         {mode==='3d' && <select value={base} aria-label="底图" onChange={e=>{
           if (!import.meta.env.VITE_TIANDITU_TOKEN?.trim()) return g.notify('未配置 VITE_TIANDITU_TOKEN，继续使用离线 ENU 网格')
           setBase(e.target.value as Basemap)
@@ -127,10 +147,10 @@ export default function App({config,connect}:{config:Config;connect:(c:Config)=>
         <button onClick={()=>registry.active?.northUp()} title="指北">↑ N</button>
         <button onClick={()=>registry.active?.zoomIn()}>＋</button><button onClick={()=>registry.active?.zoomOut()}>−</button>
       </div>}
-      {camera && <div className="scale" style={{width:camera.scalePx}}>{camera.scaleLabel}</div>}
+      {!network && camera && <div className="scale" style={{width:camera.scalePx}}>{camera.scaleLabel}</div>}
     </>}
     {d.draft && <Drawing d={d} finish={()=>end(true)} cancel={()=>end(false)}/>}
-    <FleetDock {...{g,selected,select,mode,switchMode,fit,focus}} draw={()=>draw()} palette={()=>show(true)} toggle={toggleFocus}/>
+    {!network && <FleetDock {...{g,selected,select,mode,switchMode,fit,focus}} draw={()=>draw()} palette={()=>show(true)} toggle={toggleFocus}/>}
     {menu && <div className="glass menu" style={{left:Math.min(menu.x,innerWidth-190),top:Math.min(menu.y,innerHeight-240)}}>
       <b>{menu.id}</b><button onClick={()=>select(menu.id)}>单机检视</button>
       <button onClick={()=>{select(menu.id);setFollow(menu.id)}}>视角跟随</button>

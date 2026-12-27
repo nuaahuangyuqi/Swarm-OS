@@ -48,6 +48,10 @@ class RunScheduler:
         run = self.current_main_run
         return run if run and key == run.run_id else self.active_services.get(key)
 
+    def uses_device(self, name):
+        runs = [self.current_main_run, *self.active_services.values()]
+        return any(run and run.status not in TERMINAL and name in run.participants for run in runs)
+
     def check(self, package_id, agent_ids, inputs=None, enu_origin=None):
         pkg = self.registry.packages.get(package_id)
         if pkg and pkg.manifest.kind == "main_task" and self.link.state.run:

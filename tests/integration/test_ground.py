@@ -15,6 +15,7 @@ from websockets.exceptions import ConnectionClosed
 
 from swarm_agent.config import load_config as agent_config
 from swarm_agent.daemon import AgentDaemon
+from swarm_common import Envelope
 from swarm_ground.config import load_config
 from swarm_ground.daemon import GroundDaemon
 from swarm_ground.preflight import GroundError
@@ -61,9 +62,9 @@ class Lab:
     async def clean(self):
         await until(lambda: not self.g.link.state.cleaning)
 
-    async def api(self, path, data=None, *, auth=True):
+    async def api(self, path, data=None, *, auth=True, method=None):
         def request():
-            req = Request("http://" + self.url + "/api/" + path,
+            req = Request("http://" + self.url + "/api/" + path, method=method,
                           data=json.dumps(data).encode() if data is not None else None,
                           headers={"Content-Type": "application/json"})
             if auth:
@@ -498,5 +499,108 @@ def test_separate_cli_processes(tmp_path):
                 except TimeoutError:
                     proc.kill()
                     await proc.wait()
+
+    asyncio.run(scenario())
+
+
+def test_dynamic_device_lifecycle():
+    async def scenario():
+        async with lab(()) as e:
+            path = "devices/" + C
+            secret, rotated = "dynamic-secret-1", "dynamic-secret-2"
+            body = dict(agent_id=C, device_token=secret, device_id="planned", source_type="real",
+                        adapter_type="mavlink", endpoint="lab-1")
+
+            async def denied(status, url, data=None, **kwargs):
+                with pytest.raises(HTTPError) as error:
+                    await e.api(url, data, **kwargs)
+                assert error.value.code == status
+                detail = error.value.read().decode()
+                assert secret not in detail and rotated not in detail and "device_token" not in detail
+
+            await denied(401, "devices", body, auth=False)
+            await denied(422, "devices", dict(body, agent_id="bad"))
+            await denied(422, "devices", dict(body, device_token=" "))
+            assert await e.api("devices", body) == {"ok": True}
+            await denied(409, "devices", body)
+            assert await e.api(path, {"endpoint": "lab-2"}, method="PUT") == {"ok": True}
+            view = (await e.api("state"))["agents"][C]
+            assert not view["agent_online"] and view["device_id"] == "planned"
+            assert view["endpoint"] == "lab-2" and view["source_type"] == "real"
+
+            cfg = agent_config(ROOT / "configs/agent.example.yaml")
+            cfg.agent_id, cfg.device_token, cfg.ground_url = C, secret, "ws://" + e.url
+            agent = e.agents[C] = AgentDaemon(cfg)
+            e.tasks.append(asyncio.create_task(agent.run()))
+            await e.ready()
+            node = e.g.server.nodes[C]
+            assert e.g.link.views()[C]["device_id"] == cfg.device_id
+
+            async def check_public():
+                state = await e.api("state")
+                async with connect("ws://" + e.url + "/ws/ui", origin=e.config.allowed_origins[0], proxy=None) as ws:
+                    await ws.send(e.config.operator_token)
+                    snapshot = json.loads(await ws.recv())
+                    assert snapshot["msg_type"] == "ui.snapshot" and C in snapshot["payload"]["agents"]
+                    for payload in (state, snapshot):
+                        for value in ("device_token", secret, rotated):
+                            assert value not in json.dumps(payload)
+
+            await check_public()
+            control, stream = node.control, node.stream
+            await e.api(path, {"endpoint": "lab-3"}, method="PUT")
+            assert node.control is control and node.stream is stream
+            await e.api(path + "/disconnect", {})
+            assert control.closed and stream.closed
+            await e.ready()
+            assert node.control is not control and node.stream is not stream
+            assert e.g.link.views()[C]["endpoint"] == "lab-3"
+
+            control, stream = node.control, node.stream
+            assert await e.api(path, {"device_token": rotated}, method="PUT") == {"ok": True}
+            assert control.closed and stream.closed and not node.online
+            async with connect("ws://" + e.url + "/ws/control", proxy=None) as ws:
+                hello = Envelope(sender=C, target="ground", msg_type="agent.hello", payload=agent.client.hello.model_dump())
+                await ws.send(hello.model_dump_json())
+                with pytest.raises(ConnectionClosed):
+                    await ws.recv()
+                assert ws.close_code == 1008
+            agent.client.hello.device_token = rotated
+            await e.ready()
+            await check_public()
+            control, stream = node.control, node.stream
+            assert await e.api(path, method="DELETE") == {"ok": True}
+            assert control.closed and stream.closed and C not in (await e.api("state"))["agents"]
+            await denied(404, path, {"device_token": secret}, method="PUT")
+            await denied(404, path + "/disconnect", {})
+            await denied(404, path, method="DELETE")
+
+    asyncio.run(scenario())
+
+
+def test_delete_busy_device():
+    async def scenario():
+        async with lab((A,)) as e:
+            async def blocked():
+                with pytest.raises(HTTPError) as error:
+                    await e.api("devices/" + A, method="DELETE")
+                assert error.value.code == 409 and json.load(error.value)["error_code"] == 5001
+                assert e.g.server.nodes[A].online
+
+            service = await e.s.start(SERVICE, [A])
+            await blocked()
+            await until(lambda: "vision.target" in e.g.link.views()[A]["effective_capabilities"])
+            run = await e.s.start(PATROL, [A])
+            await e.s.stop(service.run_id)
+            assert run.status == "RUNNING" and not e.s.active_services
+            await blocked()
+            await e.s.stop(run.run_id)
+            await e.clean()
+            # 断开后模拟清理，避免周期 state_sync 在断言前解除清理状态。
+            await e.api("devices/" + A + "/disconnect", {})
+            e.g.link.state.cleaning[A] = dict(run=run.run_id, request=None, ack=False)
+            with pytest.raises(HTTPError) as error:
+                await e.api("devices/" + A, method="DELETE")
+            assert error.value.code == 409 and json.load(error.value)["error_code"] == 5001
 
     asyncio.run(scenario())

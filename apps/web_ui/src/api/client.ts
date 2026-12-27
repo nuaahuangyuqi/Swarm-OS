@@ -20,7 +20,14 @@ export type Catalog = Package & {
   component_hashes: Record<string, string>
   manifest: { name: string; inputs: { spatial_type: Geometry | 'none' } }
 }
-export type Agent = {
+export type DeviceMetadata = {
+  device_id?: string | null
+  endpoint?: string | null
+  adapter_type?: string | null
+  source_type?: string | null
+}
+export type DeviceUpdate = DeviceMetadata & { device_token?: string }
+export type Agent = DeviceMetadata & {
   agent_id: string
   agent_online: boolean
   device_connected: boolean
@@ -93,9 +100,9 @@ export class GroundError extends Error {
 }
 
 export function client({ url, token }: Config) {
-  async function request<T>(path: string, body?: unknown): Promise<T> {
+  async function request<T>(path: string, body?: unknown, method = body === undefined ? 'GET' : 'POST'): Promise<T> {
     const res = await fetch(url + '/api/' + path, {
-      method: body === undefined ? 'GET' : 'POST',
+      method,
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     })
@@ -107,6 +114,10 @@ export function client({ url, token }: Config) {
   const agent = (id: string, path: string, body = {}) =>
     request<Ack>('agents/' + encodeURIComponent(id) + '/' + path, body)
   return {
+    register: (body: DeviceMetadata & { agent_id: string; device_token: string }) => request<Ack>('devices', body),
+    update: (id: string, body: DeviceUpdate) => request<Ack>('devices/' + encodeURIComponent(id), body, 'PUT'),
+    disconnect: (id: string) => request<Ack>('devices/' + encodeURIComponent(id) + '/disconnect', {}),
+    remove: (id: string) => request<Ack>('devices/' + encodeURIComponent(id), undefined, 'DELETE'),
     state: () => request<Snapshot>('state'),
     packages: () => request<{ packages: Catalog[] }>('packages'),
     preflight: (body: Start) => request<Check>('runs/preflight', body),
