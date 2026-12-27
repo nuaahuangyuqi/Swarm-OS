@@ -1,0 +1,137 @@
+import { useEffect, useState } from 'react'
+import type { Config } from '../api/client'
+import type { Ground } from '../api/useGround'
+
+export function Land({ send, disabled }: { send: () => void; disabled: boolean }) {
+  const [until, arm] = useState(0)
+  const [left, count] = useState(0)
+  useEffect(() => {
+    if (!until) return
+    const timer = window.setInterval(() => {
+      const seconds = Math.ceil((until - Date.now()) / 1000)
+      count(Math.max(0, seconds))
+      if (seconds <= 0) arm(0)
+    }, 100)
+    return () => clearInterval(timer)
+  }, [until])
+  return (
+    <button
+      className="danger"
+      disabled={disabled}
+      onClick={() => {
+        if (Date.now() < until) {
+          arm(0)
+          count(0)
+          send()
+        } else {
+          arm(Date.now() + 3000)
+          count(3)
+        }
+      }}
+    >
+      {left ? '再点降落 ' + left + 's' : 'LAND'}
+    </button>
+  )
+}
+
+export default function TopBar({
+  g,
+  config,
+  connect,
+  mission,
+  theme,
+  toggleTheme,
+}: {
+  g: Ground
+  config: Config
+  connect: (c: Config) => void
+  mission: () => void
+  theme: string
+  toggleTheme: () => void
+}) {
+  const [open, setOpen] = useState(false)
+  const online = g.agents.filter((a) => a.agent_online)
+  const held = online.filter((a) => a.control_state === 'HOLDING')
+  const all = (action: 'land' | 'hold') => Promise.all(online.map((a) => g.emergency(a.agent_id, action)))
+  return (
+    <>
+      <header className="glass">
+        <div className="row">
+          <strong className="brand">
+            <svg width="23" height="23" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M12 1 18 11 12 8 6 11ZM5 11 11 21 5 18 0 21ZM19 11 24 21 19 18 13 21Z" />
+            </svg>
+            SwarmOS
+          </strong>
+          <button className={'pill ' + (g.ready ? 'good' : 'amber')} onClick={() => setOpen(!open)}>
+            ● {g.connection} ⌄
+          </button>
+          <span className="muted">
+            {online.length} / {g.agents.length} 在线
+          </span>
+        </div>
+        <button className="pill task" onClick={mission}>
+          {g.run ? g.run.package_id + ' · ' + g.run.status : '主任务 · 空闲'} ›
+        </button>
+        <div className="row">
+          <button title="切换明暗主题" onClick={toggleTheme}>
+            {theme === 'dark' ? '☼' : '☾'}
+          </button>
+          {!!held.length && (
+            <button className="good" onClick={() => Promise.all(held.map((a) => g.resume(a.agent_id)))}>
+              ↻ 恢复悬停 ({held.length})
+            </button>
+          )}
+          <button disabled={!online.length} className="hold" onClick={() => all('hold')}>
+            HOLD
+          </button>
+          <Land
+            key={online.map((a) => a.agent_id + a.context_epoch).join() + g.run?.run_id}
+            disabled={!online.length}
+            send={() => all('land')}
+          />
+        </div>
+      </header>
+      {open && (
+        <form
+          className="glass settings"
+          onSubmit={(e) => {
+            e.preventDefault()
+            const form = new FormData(e.currentTarget)
+            const url = new URL(String(form.get('url')))
+            if (
+              !['http:', 'https:'].includes(url.protocol) ||
+              url.username ||
+              url.password ||
+              url.pathname !== '/' ||
+              url.search ||
+              url.hash
+            )
+              return g.notify('请输入 http 或 https 的 Ground 根地址')
+            connect({ url: url.origin, token: String(form.get('token')) })
+          }}
+        >
+          <h3>Ground 连接</h3>
+          <label>
+            服务地址
+            <input name="url" type="url" pattern="https?://.+" required defaultValue={config.url} />
+          </label>
+          <label>
+            操作员 Token
+            <input name="token" type="password" required defaultValue={config.token} />
+          </label>
+          <small>凭据保存在此浏览器的本地存储中</small>
+          <button className="primary">保存并重连</button>
+        </form>
+      )}
+      {!!g.warning.length && (
+        <div className="alarm" role="alert">
+          TIMEOUT_UNKNOWN · {g.warning.join('、')} 结果未知，禁止自动换 ID 重试，请人工核对遥测
+          <button onClick={g.clearWarning} style={{ marginLeft: 12, padding: '4px 10px', background: 'white', color: '#a61b30' }}>
+            我已核对遥测
+          </button>
+        </div>
+      )}
+    </>
+  )
+}

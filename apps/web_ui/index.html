@@ -2,74 +2,12 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>集群联调台</title>
-  <link rel="stylesheet" href="style.css">
-  <script defer src="app.js"></script>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SwarmOS · 集群态势</title>
+  <link rel="icon" href="/icons/uav.svg">
+  <link rel="stylesheet" href="/assets/cesium/Widgets/widgets.css">
+  <script>window.CESIUM_BASE_URL = '/assets/cesium/'</script>
+  <script src="/assets/cesium/Cesium.js"></script>
 </head>
-<body>
-<header>
-  <h1><svg width="30" height="30" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true">
-    <path d="M16 1 24 16 16 12 8 16Z M8 14 16 29 8 25 0 29Z M24 14 32 29 24 25 16 29Z"/>
-  </svg>集群联调台</h1>
-  <label>Ground <input id="url" type="url" value="http://127.0.0.1:8765"></label>
-  <label>Token <input id="token" type="password" value="replace-with-operator-token" autocomplete="off"></label>
-  <button id="connect" class="primary">连接</button>
-  <button id="refresh" disabled>刷新</button>
-  <span id="socket" role="status" title="/ws/ui">未连接</span>
-</header>
-<div id="warning" role="alert" hidden></div>
-<main>
-  <section>
-    <h2>设备状态 <small id="count"></small></h2>
-    <div id="cards">连接 Ground 后查看设备</div>
-  </section>
-  <section>
-    <h2>ENU 俯视图 <small>每格 5 m</small></h2>
-    <canvas width="1000" height="640" aria-label="各机东向和北向位置、相对高度及控制状态"></canvas>
-  </section>
-  <section>
-    <h2>任务与服务</h2>
-    <fieldset disabled>
-      <div class="row">
-        <select id="package" aria-label="算法包"></select>
-        <button id="check">预检</button>
-        <button id="start" class="primary">启动</button>
-      </div>
-      <div class="row" id="participants"></div>
-      <div id="feedback" role="status"></div>
-      <div id="suggestions"></div>
-      <h3>当前主任务</h3>
-      <div id="run">暂无主任务</div>
-      <h3>常驻服务</h3>
-      <div id="services">暂无服务</div>
-    </fieldset>
-  </section>
-  <section>
-    <h2>实时事件 <small>最新在前</small></h2>
-    <ol id="events" aria-live="polite"></ol>
-  </section>
-</main>
-<template id="card">
-  <article>
-    <div class="row"><strong></strong><b class="state"></b></div>
-    <div class="health"></div>
-    <dl>
-      <dt>位置 E / N / Z</dt><dd class="pose"></dd>
-      <dt>电量 · RTT</dt><dd class="power"></dd>
-      <dt>授权版本</dt><dd class="epoch"></dd>
-      <dt>清理 · 冲突</dt><dd class="flags"></dd>
-    </dl>
-    <div class="caps"></div>
-    <div class="primitives"></div>
-    <div class="row actions">
-      <select aria-label="急停作用域"><option>DEVICE</option><option>TASK</option></select>
-      <button class="danger" data-action="hold">HOLD</button>
-      <button class="danger" data-action="land">LAND</button>
-      <button class="resume">Resume</button>
-    </div>
-    <button class="clear" hidden>Clear Conflict</button>
-  </article>
-</template>
-</body>
+<body style="margin:0"><div id="root"></div><script type="module" src="/src/main.tsx"></script></body>
 </html>

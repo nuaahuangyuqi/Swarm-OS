@@ -1,0 +1,145 @@
+import type { Geometry } from '../map/types'
+
+export type Config = { url: string; token: string }
+export const defaults = {
+  url: localStorage.getItem('ground_url') || 'http://127.0.0.1:8765',
+  token: localStorage.getItem('operator_token') || 'replace-with-operator-token',
+}
+export type Sample = {
+  session_id: string
+  sample_seq: number
+  rel_alt_m: number
+  battery_percent: number | null
+  enu_pose: { x_e_m: number; y_n_m: number; z_up_m?: number; yaw_rad?: number } | null
+  z_up_m: number | null
+  rc_override: boolean
+}
+type Package = { package_id: string; version: string; kind: 'main_task' | 'service' | 'primitive' }
+export type Catalog = Package & {
+  manifest_hash: string
+  component_hashes: Record<string, string>
+  manifest: { name: string; inputs: { spatial_type: Geometry | 'none' } }
+}
+export type Agent = {
+  agent_id: string
+  agent_online: boolean
+  device_connected: boolean
+  telemetry: Sample | null
+  telemetry_freshness: string
+  control_state: 'IDLE' | 'ACTIVE' | 'HOLDING' | 'DETACHED'
+  context_epoch: number
+  reconciling: boolean
+  conflict: boolean
+  rtt_ms: number | null
+  installed_packages: (Package & { provided_capabilities: string[]; active_as_primitive: boolean })[]
+  effective_capabilities: string[]
+}
+type Geo = { lat_deg: number; lon_deg: number; alt_amsl_m?: number | null }
+type Points =
+  { frame: 'LOCAL_ENU'; points: { x_e_m: number; y_n_m: number }[] } | { frame: 'WGS84'; points: Geo[] }
+type Spatial = Points & { type: Geometry | 'none' }
+export type Start = { package_id: string; agent_ids: string[]; inputs?: { spatial: Spatial } }
+type Result = {
+  business_success: boolean | null
+  summary: string
+  reported_by: string
+  metrics: Record<string, unknown>
+  overlays: (Points & { overlay_id: string; geometry_type: Geometry; label: string; style?: { color?: string } })[]
+}
+export type Run = {
+  run_id: string
+  package_id: string
+  status: string
+  instances: Record<string, { status: string; message?: string }>
+  participants: Record<string, { status: string }>
+  inputs: { spatial: Spatial }
+  enu_origin: Geo | null
+  result: Result | null
+  node_results: Record<string, Result>
+}
+export type LogEvent = {
+  timestamp_ms: number
+  code: string | number
+  severity?: string
+  agent_id?: string
+  message?: string
+  title?: string
+  status?: string
+  source?: string
+  package_id?: string
+  detail?: unknown
+}
+export type Snapshot = {
+  agents: Record<string, Agent>
+  current_main_run: Run | null
+  active_services: Record<string, Run>
+  recent_events: LogEvent[]
+}
+export type Primitive = { package_id: string; version: string; capability: string }
+export type Suggestion = Primitive & { agent_id: string; action: 'run.start' | 'primitive.activate' }
+export type Check = {
+  ok: boolean
+  error_code?: number
+  message?: string
+  suggested_actions?: Suggestion[]
+  agent_id?: string
+}
+export type Ack = { status?: string; error_code?: number; message?: string }
+export type Scope = 'DEVICE' | 'TASK'
+export class GroundError extends Error {
+  constructor(readonly body: Check) {
+    super([body.error_code, body.agent_id, body.message].filter(Boolean).join(' · '))
+  }
+}
+
+export function client({ url, token }: Config) {
+  async function request<T>(path: string, body?: unknown): Promise<T> {
+    const res = await fetch(url + '/api/' + path, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    const data = await res.json()
+    if (res.status === 409) throw new GroundError(data)
+    if (!res.ok) throw new Error(typeof data.detail === 'string' ? data.detail : JSON.stringify(data))
+    return data
+  }
+  const agent = (id: string, path: string, body = {}) =>
+    request<Ack>('agents/' + encodeURIComponent(id) + '/' + path, body)
+  return {
+    state: () => request<Snapshot>('state'),
+    packages: () => request<{ packages: Catalog[] }>('packages'),
+    preflight: (body: Start) => request<Check>('runs/preflight', body),
+    start: (body: Start) => request<Run>('runs', body),
+    stop: (id: string) => request<Run>('runs/' + encodeURIComponent(id) + '/stop', {}),
+    emergency: (id: string, action: 'hold' | 'land', scope: Scope, run_id?: string) =>
+      agent(id, 'emergency', { action, scope, run_id }),
+    resume: (id: string) => agent(id, 'resume'),
+    primitive: (id: string, p: Primitive, enabled: boolean) =>
+      agent(id, 'primitives', {
+        package_id: p.package_id,
+        version: p.version,
+        capability: p.capability,
+        enabled,
+      }),
+    clear: (id: string) => agent(id, 'clear-conflict'),
+  }
+}
+export const running = (run: Run | null) => !!run && ['STARTING', 'RUNNING', 'STOPPING'].includes(run.status)
+export const eligible = (a: Agent) =>
+  a.agent_online &&
+  a.device_connected &&
+  !a.conflict &&
+  !a.reconciling &&
+  a.telemetry_freshness === 'FRESH' &&
+  a.telemetry?.rc_override === false
+export function phrase(a: Agent) {
+  if (!a.agent_online) return '离线'
+  if (a.conflict) return '冲突'
+  if (a.reconciling) return '清理中'
+  if (!a.device_connected) return '断连'
+  if (a.telemetry?.rc_override) return '遥控接管'
+  if (a.telemetry_freshness !== 'FRESH') return '遥测过期'
+  return { ACTIVE: '巡航', HOLDING: '悬停', DETACHED: '已撤权', IDLE: '待命' }[a.control_state]
+}
+export const fmt = (v?: number | null) => (v == null ? '—' : v.toFixed(1))
