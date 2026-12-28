@@ -2,7 +2,7 @@
 import asyncio
 import json
 import socket
-from time import monotonic as now
+from time import monotonic as now, time_ns
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
@@ -22,8 +22,8 @@ def client(url, origin):
 async def snapshot(ws, store):
     await ws.send(store.token)
     packet = json.loads(await asyncio.wait_for(ws.recv(), 1.5))
-    assert packet["msg_type"] == "ui.snapshot"
-    return packet["payload"]
+    assert packet["type"] == "ui.snapshot"
+    return packet["data"]
 
 
 async def access(g):
@@ -81,7 +81,7 @@ async def pressure(g, fast, received, batches, trace):
         assert peak >= 16384, peak
         assert len(store.dropped)==1 and fast in store.clients
         assert received == list(range(540))
-        recent = [x["index"] for x in store.recent_events]
+        recent = [x["detail"]["index"] for x in store.recent_events]
         assert recent == list(range(40,540))
         assert len(batches) - batch_count >= 10
         progress = {}
@@ -113,23 +113,23 @@ async def observe(g, directory, service_test):
         async def read():
             async for raw in ws:
                 frame = json.loads(raw)
-                p = frame["payload"]
+                p = frame["data"]
                 t = now()
-                if frame["msg_type"] == "ui.telemetry_batch":
+                if frame["type"] == "ui.telemetry_batch":
                     assert set(p)==set(g.nodes)
                     for item in p.values():
-                        assert item["sample"]["enu_pose"] and item["sample"]["battery_percent"]==90
+                        assert item["flight_mode"] == "MOCK" and "flight_health" in item
                         assert item["rtt_ms"] is not None
                     batches.append(t)
-                    trace("batch",p[A]["sample"]["sample_seq"],p[B]["sample"]["sample_seq"])
+                    trace("batch", frame["ts_ms"], p[A]["rel_alt_m"], p[B]["rel_alt_m"])
                 else:
-                    assert frame["msg_type"]=="ui.event"
-                    delay = (t-p["recorded"])*1000
-                    trace("event",p["code"],p.get("index"),round(delay,3))
+                    assert frame["type"]=="ui.event"
+                    delay = time_ns()/1e6 - p["timestamp_ms"]
+                    trace("event",p["code"],(p["detail"] or {}).get("index"),round(delay,3))
                     if p["code"]=="CAPABILITY_LOST":
                         losses.append((t,delay))
                     if p["code"]=="MOCK":
-                        received.append(p["index"])
+                        received.append(p["detail"]["index"])
                         age.append(delay)
 
         reader = asyncio.create_task(read())
@@ -149,7 +149,7 @@ async def observe(g, directory, service_test):
             assert 5<=rate<=10 and max(durations)<200
             async with client(g.url,store.origin) as fresh:
                 snap = await snapshot(fresh,store)
-                assert [x["index"] for x in snap["recent_events"]] == list(range(40,540))
+                assert [x["detail"]["index"] for x in snap["recent_events"]] == list(range(40,540))
                 assert not snap["active_services"]
             ui = dict(denied=3,snapshot_ms=first_ms,critical_ms=round(critical[1],3),
                       hz=round(rate,3),interval_ms=stats(durations), event_ms=stats(age),slow=slow)

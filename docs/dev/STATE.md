@@ -1,10 +1,10 @@
 # STATE.md · 开发热记忆（唯一进度真相）
 
 - **初始审计基线**：Git `c23257111c4ff2a6d738848ef6860fc4143358ea`
-- **最近已验收批次**：Batch 06 / T16–T19（节点 3 前半通过，基于 `51668c4` 的未提交工作区，含新增 `packages/swarm_sdk/{comm,capability}.py`、`tests/unit/test_sdk_domains.py`、`tests/integration/test_sdk_exchange.py`，归档见 [batch-06-T16-T19.md](archive/batch-06-T16-T19.md)，尚未提交 Git）
-- **最近有记录的完整回归**：基于 `51668c4` 的未提交工作区，unit + integration 173 passed（0 xfailed），M4 smoke、faults --trials 1、e17 --trials 1 通过（Batch 06 独立验收实跑）
-- **当前阶段**：阶段 3 · 双机协同与地面接口（`T16–T19` 已完成，待收尾地面 REST & `/ws/ui` `T20–T24`）
-- **当前批次**：待派单（`DRAFT`，下一拟派：`Batch 07` · `T20–T24`）
+- **最近已验收批次**：Batch 07 / T20–T24（未提交，基于 `b771b5c` 的工作区改动，归档见 [batch-07-T20-T24.md](archive/batch-07-T20-T24.md)）
+- **最近有记录的完整回归**：基于 `b771b5c` 的 Batch 07 未提交工作区，unit + integration 177 passed，M4 smoke 与 faults --trials 1 通过（Batch 07 独立验收实跑）
+- **当前阶段**：阶段 4 · 仿真交付（节点 1–3 全部完成，待启动 `T25–T28`）
+- **当前批次**：待派单（`DRAFT`，下一拟派：`Batch 08` · 仿真交付）
 - **外部真机基线**：`the-ninth-moon/drone_ws` — ROS 1 `master · v2.1-ros1`（优先）/ ROS 2 `ros2-humble · v2.1-ros2`（预留）
 - **排除范围**：`web_ui` 前端实现延期；不引入 `drone_server` UDP v2.1 与 `sim_uav`；不改 `docs/m4_experiments/` 历史报告
 
@@ -38,11 +38,11 @@
 - [x] `T17` P1 服务权限与观测（清单校验、`updated_at_ms`、`latest/wait`）
 - [x] `T18` P0 空间与流语义（`z_mode`、`SWARM_ENU` 拒执 `1003`）
 - [x] `T19` P1 遥测、进度与结果（`get_telemetry_all`、`business_success=None`）
-- [ ] `T20` P1 REST 统一错误与设备（M1 A.0–A.2 #1–8）
-- [ ] `T21` P1 预检与能力引导（M1 A.3 #9–10、无 `agent` 源码 C2 引导）
-- [ ] `T22` P1 启停返回时机（201 `STARTING`、`STOPPING`）
-- [ ] `T23` P0 急停与恢复接口（M1 A.3 #12–13）
-- [ ] `T24` P1 后端快照与推送（`type/ts_ms/data`、清 `recorded`、冲突事件）
+- [x] `T20` P1 REST 统一错误与设备（M1 A.0–A.2 #1–8）
+- [x] `T21` P1 预检与能力引导（M1 A.3 #9–10、无 `agent` 源码 C2 引导）
+- [x] `T22` P1 启停返回时机（201 `STARTING`、`STOPPING`）
+- [x] `T23` P0 急停与恢复接口（M1 A.3 #12–13）
+- [x] `T24` P1 后端快照与推送（`type/ts_ms/data`、清 `recorded`、冲突事件）
 
 **节点 4 · 仿真交付**
 - [ ] `T25` P1 5 套标准模板
@@ -59,4 +59,4 @@
 - [ ] `T34` P2 双机联合实飞验收（`FLY`）
 
 ## 下一步
-- 建议先将 Batch 06 已验收改动提交 Git，再由 Gemini 派单 **Batch 07（节点 3 后半 · 地面 REST & `/ws/ui`：`T20`–`T24`）**。
+- 建议先将已验收的 Batch 07 改动提交 Git，再由 Gemini 派单 **节点 4 · 仿真交付（`T25–T28`）**（含 5 套标准模板、C1 第 6 套 `patrol_dual_area` + L2 原语、双机可复现配置及 M5 C/E 仿真回归，并顺带清理旧 `tests/comm_lab/experiment/batch4.py` 夹具）。

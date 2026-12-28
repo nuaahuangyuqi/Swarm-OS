@@ -26,6 +26,7 @@ class GroundDaemon:
         self.app = self.server.app
         self.store = RealtimeStateStore(self.server.nodes, config.operator_token,
                                         config.allowed_origins, snapshot_provider=self.snapshot)
+        self.server.on_event = self.store.event
         self.link = GroundLink(self.server, self.registry, self.store)
         self.server.recovery = self.link
         self.local = LocalHost("ground", self.forward, noop, noop, on_control=self.control,

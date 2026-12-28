@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 from pathlib import Path
 
+from swarm_common.models import InstalledPackageSummary
 from swarm_common.manifest import PackageManifest, compute_component_hashes, compute_manifest_hash, load_manifest
 
 
@@ -43,4 +44,12 @@ class PackageRegistry:
         return bool(pkg and pkg.manifest.kind == "service" and pkg.matches(item))
 
     def list(self):
-        return [dict(**p.identity(), manifest=p.manifest.model_dump()) for p in self.packages.values()]
+        summaries = []
+        for pkg in self.packages.values():
+            parts = pkg.manifest.components
+            roles = [role for role in ("ground", "agent") if getattr(parts, role)]
+            tags = {tag for role in roles for tag in getattr(parts, role).provided_capabilities}
+            summaries.append(InstalledPackageSummary(
+                **pkg.identity(), components=roles, provided_capabilities=sorted(tags),
+                is_builtin="builtin_primitives" in pkg.directory.parts))
+        return summaries

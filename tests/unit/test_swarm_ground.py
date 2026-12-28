@@ -107,7 +107,7 @@ def test_bearer_and_origins(ground):
             if origin == "bad":
                 ws.close.assert_awaited_once_with(1008)
             else:
-                assert ws.send_json.await_args.args[0]["msg_type"] == "ui.snapshot"
+                assert ws.send_json.await_args.args[0]["type"] == "ui.snapshot"
 
     asyncio.run(scenario())
 
@@ -243,5 +243,40 @@ def test_handshake_replaces_service_evidence(ground, change):
         assert link.installed[NAME] == hello.installed_packages
         assert not link.state.service_instances and not link.state.services and not scheduler.active_services
         await asyncio.gather(*scheduler.cleanup)
+
+    asyncio.run(scenario())
+
+
+def test_ui_event_ring_and_slow_clients(ground):
+    from swarm_common.models import SystemEvent
+
+    async def scenario():
+        store = ground.store
+        origin = ground.config.allowed_origins[0]
+        invalid = AsyncMock(headers={"origin": origin})
+        invalid.receive_text.return_value = "invalid"
+        await store.observe(invalid)
+        invalid.close.assert_awaited_once_with(1008)
+        invalid.send_json.assert_not_called()
+
+        transport = Mock()
+        ws = AsyncMock(headers={"origin": origin}, scope={"transport": transport})
+        ws.receive_text.return_value = store.token
+
+        async def blocked(packet):
+            await asyncio.Event().wait()
+
+        ws.send_json.side_effect = blocked
+        await asyncio.wait_for(store.observe(ws), 1)
+        transport.abort.assert_called_once()
+        assert store.dropped[-1][0] == "write_timeout"
+        store.clients[ws] = asyncio.Queue(maxsize=128)
+        fast = Mock()
+        store.clients[fast] = asyncio.Queue(maxsize=128)
+        for index in range(501):
+            store.event(dict(code=index))
+            assert store.clients[fast].get_nowait()["code"] == index
+        assert ws not in store.clients and store.dropped[-1][0] == "queue"
+        assert [SystemEvent.model_validate(x).code for x in store.recent_events] == list(range(1, 501))
 
     asyncio.run(scenario())

@@ -17,6 +17,7 @@ from websockets.exceptions import ConnectionClosed
 from swarm_agent.config import load_config as agent_config
 from swarm_agent.daemon import AgentDaemon
 from swarm_common import Envelope
+from swarm_common.models import InstalledPackageSummary, SystemEvent
 from swarm_ground.config import load_config
 from swarm_ground.daemon import GroundDaemon
 from swarm_ground.preflight import GroundError
@@ -71,6 +72,7 @@ class Lab:
             if auth:
                 req.add_header("Authorization", "Bearer " + self.config.operator_token)
             with urlopen(req, timeout=8) as response:
+                assert response.status == (201 if path in ("runs", "devices") and data is not None else 200)
                 return json.load(response)
         return await asyncio.to_thread(request)
 
@@ -113,19 +115,23 @@ def test_three_modes_and_c2():
                 assert set(run.node_results) == set(run.instances)
                 assert e.g.server.router.closed
                 await e.clean()
-            body = dict(package_id=PATROL, agent_ids=[A, B])
+            body = dict(package_id=PATROL, version="1.0.0", participants=[A, B])
             check = await e.api("runs/preflight", body)
             assert check["error_code"] == 3002
             assert {s["package_id"] for s in check["suggested_actions"]} == {SERVICE}
             assert not e.s.active_services
-            service = await e.api("runs", dict(package_id=SERVICE, agent_ids=[A, B]))
-            assert service["status"] == "RUNNING"
+            service = await e.api("runs", dict(package_id=SERVICE, version="1.0.0", participants=[A, B]))
+            assert service["status"] == "STARTING"
             await until(lambda: len(e.g.link.state.service_instances) == 2)
             assert (await e.api("runs/preflight", body))["ok"]
             result = await e.api("runs", body)
-            assert result["status"] == "RUNNING"
+            assert result["status"] == "STARTING"
             await until(lambda: len(e.s.current_main_run.node_results) == 2)
-            assert (await e.api("runs/" + result["run_id"] + "/stop", {}))["status"] == "STOPPED"
+            assert (await e.api("state"))["current_main_run"]["status"] == "RUNNING"
+            stop = "runs/" + result["run_id"] + "/stop"
+            assert (await e.api(stop, {"reason": "test"}))["status"] == "STOPPING"
+            await until(lambda: e.s.current_main_run.status == "STOPPED")
+            assert (await e.api(stop, method="POST"))["status"] == "STOPPED"
             await e.clean()
             assert service["run_id"] in e.s.active_services
             await e.s.stop(service["run_id"])
@@ -139,7 +145,11 @@ def test_rest_and_ws():
             with pytest.raises(HTTPError) as error:
                 await e.api("state", auth=False)
             assert error.value.code == 401
-            assert len((await e.api("packages"))["packages"]) >= 5
+            packages = await e.api("packages")
+            assert len(packages["ground_packages"]) >= 5
+            for group in [packages["ground_packages"], *packages["agent_packages"].values()]:
+                for item in group:
+                    InstalledPackageSummary.model_validate(item)
             primitive = dict(package_id="pkg.builtin.waypoint", capability="control.l2_waypoint", version="1.0.0")
             for enabled in (False, True):
                 reply = await e.api(f"agents/{A}/primitives", dict(primitive, enabled=enabled))
@@ -147,11 +157,11 @@ def test_rest_and_ws():
                 assert "control.basic" in reply["effective_capabilities"]
                 assert ("control.l2_waypoint" in reply["effective_capabilities"]) == enabled
                 state_packages = (await e.api("state"))["agents"][A]["installed_packages"]
-                listed_packages = (await e.api("packages"))["installed_packages"][A]
+                listed_packages = (await e.api("packages"))["agent_packages"][A]
                 for packages in (state_packages, listed_packages):
                     item = next(p for p in packages if p["package_id"] == primitive["package_id"])
                     assert item["active_as_primitive"] is enabled
-            assert (await e.api(f"agents/{A}/clear-conflict", {}))["ok"]
+            assert (await e.api(f"agents/{A}/clear-conflict", {}))["conflict_cleared"]
             state = await e.api("state")
             assert state["agents"][A]["telemetry_freshness"] == "FRESH"
             assert e.config.devices[A] not in json.dumps(state)
@@ -164,9 +174,20 @@ def test_rest_and_ws():
                     else:
                         await ws.send(e.config.operator_token)
                         snapshot = json.loads(await ws.recv())
-                        assert snapshot["msg_type"] == "ui.snapshot"
-                        assert set(snapshot["payload"]["agents"]) == {A, B}
-                        assert json.loads(await ws.recv())["msg_type"] == "ui.telemetry_batch"
+                        assert snapshot["type"] == "ui.snapshot"
+                        assert set(snapshot["data"]["agents"]) == {A, B}
+                        assert set(snapshot) == {"type", "ts_ms", "data"}
+                        batch = json.loads(await ws.recv())
+                        assert batch["type"] == "ui.telemetry_batch"
+                        assert batch["data"][A]["flight_health"] == state["agents"][A]["telemetry"]["flight_health"]
+                        start = time.monotonic()
+                        for _ in range(4):
+                            assert json.loads(await ws.recv())["type"] == "ui.telemetry_batch"
+                        assert 5 <= 4 / (time.monotonic() - start) <= 10
+                        e.g.store.event(dict(code="CHECK"))
+                        event = json.loads(await asyncio.wait_for(ws.recv(), 0.1))
+                        assert event["type"] == "ui.event"
+                        assert SystemEvent.model_validate(event["data"]).code == "CHECK"
 
     asyncio.run(scenario())
 
@@ -292,7 +313,7 @@ def test_e27_e28_emergency_during_stop():
             try:
                 start = time.monotonic()
                 reply = await e.g.link.emergency(A, "TASK", "hold", run.run_id)
-                assert reply["status"] == "ACCEPTED" and time.monotonic() - start < 0.05
+                assert reply["outcome"] == "ACCEPTED" and time.monotonic() - start < 0.05
                 assert not stop.done() and agent.active is None
             finally:
                 release.set()
@@ -302,7 +323,7 @@ def test_e27_e28_emergency_during_stop():
             body = dict(scope="DEVICE", action="hold")
             assert (await e.api(f"agents/{A}/emergency", body))["error_code"] == 2003
             agent.adapter.set_emergency_behavior("timeout")
-            assert (await e.g.link.emergency(A, "DEVICE", "hold"))["status"] == "TIMEOUT_UNKNOWN"
+            assert (await e.g.link.emergency(A, "DEVICE", "hold"))["outcome"] == "TIMEOUT_UNKNOWN"
 
     asyncio.run(scenario())
 
@@ -364,7 +385,7 @@ def test_e29_e30_detached_and_e32_plugin_event():
             assert reply.error_code == 5003
             await until(lambda: any(i["code"] == "PRIMITIVE_FAILED" for i in e.g.store.recent_events))
             plugin.start = original
-            assert (await e.api(f"agents/{A}/resume", {}))["status"] == "ACCEPTED"
+            assert (await e.api(f"agents/{A}/resume", {"run_id": run.run_id}))["outcome"] == "ACCEPTED"
             agent.adapter.set_connected(False)
             await until(lambda: run.participants[A].status == "DETACHED")
             assert e.g.server.nodes[A].online and not e.g.server.nodes[A].fresh
@@ -372,7 +393,7 @@ def test_e29_e30_detached_and_e32_plugin_event():
             await until(lambda: e.g.server.nodes[A].fresh)
             with pytest.raises(HTTPError) as denied:
                 await e.api(f"agents/{A}/resume", {})
-            assert denied.value.code == 409
+            assert denied.value.code == 409 and json.load(denied.value)["error_code"] == 2004
 
             node = e.g.server.nodes[B]
             peer = e.agents[B]
@@ -386,7 +407,7 @@ def test_e29_e30_detached_and_e32_plugin_event():
             await until(lambda: node.online and node.fresh and node.sync.control_state == "DETACHED")
             with pytest.raises(HTTPError) as denied:
                 await e.api(f"agents/{B}/resume", {})
-            assert denied.value.code == 409
+            assert denied.value.code == 409 and json.load(denied.value)["error_code"] == 2004
             await until(lambda: run.status == "FAILED")
             assert not run.has_data_gap
 
@@ -487,12 +508,12 @@ def test_separate_cli_processes(tmp_path):
                     if all(a["telemetry_freshness"] == "FRESH" for a in state["agents"].values()):
                         break
                     await asyncio.sleep(0.05)
-                run = await env.api("runs", dict(package_id=HYBRID, agent_ids=[A, B]))
-                assert run["status"] == "RUNNING"
+                run = await env.api("runs", dict(package_id=HYBRID, version="1.0.0", participants=[A, B]))
+                assert run["status"] == "STARTING"
                 while True:
                     state = await env.api("state")
                     run = state["current_main_run"]
-                    if run["status"] != "RUNNING" and not any(a["reconciling"] for a in state["agents"].values()):
+                    if run["status"] not in ("STARTING", "RUNNING") and not any(a["reconciling"] for a in state["agents"].values()):
                         break
                     await asyncio.sleep(0.05)
                 assert run["status"] == "SUCCEEDED" and len(run["node_results"]) == 3
@@ -515,7 +536,7 @@ def test_dynamic_device_lifecycle():
             path = "devices/" + C
             secret, rotated = "dynamic-secret-1", "dynamic-secret-2"
             body = dict(agent_id=C, device_token=secret, device_id="planned", source_type="real",
-                        adapter_type="mavlink", endpoint="lab-1")
+                        device_type="uav")
 
             async def denied(status, url, data=None, **kwargs):
                 with pytest.raises(HTTPError) as error:
@@ -523,16 +544,24 @@ def test_dynamic_device_lifecycle():
                 assert error.value.code == status
                 detail = error.value.read().decode()
                 assert secret not in detail and rotated not in detail and "device_token" not in detail
+                error_body = json.loads(detail)
+                if status == 409:
+                    assert error_body["error_code"] is None and error_body["reason"] == "DEVICE_EXISTS"
+                if status == 401:
+                    assert error_body["reason"] == "UNAUTHORIZED"
 
             await denied(401, "devices", body, auth=False)
             await denied(422, "devices", dict(body, agent_id="bad"))
             await denied(422, "devices", dict(body, device_token=" "))
-            assert await e.api("devices", body) == {"ok": True}
+            assert await e.api("devices", body) == dict(agent_id=C, device_id="planned", source_type="real",
+                                                        device_type="uav", registered=True)
+            await denied(422, path, {}, method="PUT")
             await denied(409, "devices", body)
-            assert await e.api(path, {"endpoint": "lab-2"}, method="PUT") == {"ok": True}
+            assert await e.api(path, {"device_type": "lab-2"}, method="PUT") == dict(
+                agent_id=C, updated=True, token_rotated=False)
             view = (await e.api("state"))["agents"][C]
             assert not view["agent_online"] and view["device_id"] == "planned"
-            assert view["endpoint"] == "lab-2" and view["source_type"] == "real"
+            assert view["device_type"] == "lab-2" and view["source_type"] == "real"
 
             cfg = agent_config(ROOT / "configs/agent.example.yaml")
             cfg.agent_id, cfg.device_token, cfg.ground_url = C, secret, "ws://" + e.url
@@ -547,23 +576,24 @@ def test_dynamic_device_lifecycle():
                 async with connect("ws://" + e.url + "/ws/ui", origin=e.config.allowed_origins[0], proxy=None) as ws:
                     await ws.send(e.config.operator_token)
                     snapshot = json.loads(await ws.recv())
-                    assert snapshot["msg_type"] == "ui.snapshot" and C in snapshot["payload"]["agents"]
+                    assert snapshot["type"] == "ui.snapshot" and C in snapshot["data"]["agents"]
                     for payload in (state, snapshot):
                         for value in ("device_token", secret, rotated):
                             assert value not in json.dumps(payload)
 
             await check_public()
             control, stream = node.control, node.stream
-            await e.api(path, {"endpoint": "lab-3"}, method="PUT")
+            await e.api(path, {"device_type": "lab-3"}, method="PUT")
             assert node.control is control and node.stream is stream
             await e.api(path + "/disconnect", {})
             assert control.closed and stream.closed
             await e.ready()
             assert node.control is not control and node.stream is not stream
-            assert e.g.link.views()[C]["endpoint"] == "lab-3"
+            assert e.g.link.metadata[C]["device_type"] == "lab-3"
 
             control, stream = node.control, node.stream
-            assert await e.api(path, {"device_token": rotated}, method="PUT") == {"ok": True}
+            assert await e.api(path, {"device_token": rotated}, method="PUT") == dict(
+                agent_id=C, updated=True, token_rotated=True)
             assert control.closed and stream.closed and not node.online
             async with connect("ws://" + e.url + "/ws/control", proxy=None) as ws:
                 hello = Envelope(sender=C, target="ground", msg_type="agent.hello", payload=agent.client.hello.model_dump())
@@ -578,7 +608,7 @@ def test_dynamic_device_lifecycle():
             await e.ready()
             await check_public()
             control, stream = node.control, node.stream
-            assert await e.api(path, method="DELETE") == {"ok": True}
+            assert await e.api(path, method="DELETE") == dict(agent_id=C, deleted=True)
             assert control.closed and stream.closed and C not in (await e.api("state"))["agents"]
             await denied(404, path, {"device_token": secret}, method="PUT")
             await denied(404, path + "/disconnect", {})
@@ -593,7 +623,8 @@ def test_delete_busy_device():
             async def blocked():
                 with pytest.raises(HTTPError) as error:
                     await e.api("devices/" + A, method="DELETE")
-                assert error.value.code == 409 and json.load(error.value)["error_code"] == 5001
+                body = json.load(error.value)
+                assert error.value.code == 409 and body["error_code"] == 5001 and body["reason"] == "DEVICE_BUSY"
                 assert e.g.server.nodes[A].online
 
             service = await e.s.start(SERVICE, [A])
@@ -625,10 +656,21 @@ def test_manifest_only_ground(tmp_path):
     async def scenario():
         async with lab(packages=tmp_path) as e:
             assert e.g.registry.packages[PATROL].component_hashes == {}
+            body = dict(package_id=PATROL, version="1.0.0", participants=[A, B])
+            check = await e.api("runs/preflight", body)
+            assert check["error_code"] == 3002 and check["locked_enu_origin"] is None
+            assert check["missing_capabilities"] == [dict(agent_id=n, capability="vision.target") for n in (A, B)]
+            assert check["suggested_actions"] == [dict(agent_id=n, package_id=SERVICE, version="1.0.0",
+                                                       action_type="start_service") for n in (A, B)]
+            assert not e.s.active_services and e.s.current_main_run is None
+            packages = e.g.link.installed[A]
+            e.g.link.installed[A] = [p for p in packages if p["package_id"] != SERVICE]
+            assert (await denied_api(e, 409, "runs/preflight", body))["error_code"] == 3001
+            e.g.link.installed[A] = packages
             with pytest.raises(GroundError) as error:
                 e.s.check(PATROL, [A, B])
             assert error.value.body["error_code"] == 3002
-            assert {s["package_id"] for s in error.value.body["suggested_actions"]} == {SERVICE}
+            assert {s["package_id"] for s in error.value.body["detail"]["suggested_actions"]} == {SERVICE}
             installed = next(p for p in e.g.link.installed[B] if p["package_id"] == SERVICE)
             hashes = installed["component_hashes"]
             original = hashes["agent"]
@@ -661,6 +703,8 @@ def test_conflict_ack_before_close():
                 assert reply.msg_type == "ground.hello_ack" and reply.reply_to == hello.msg_id
                 assert reply.payload["accepted"] is False
                 assert reply.payload["reason"] == "DUPLICATE_AGENT_CONFLICT"
+                event = SystemEvent.model_validate(e.g.store.recent_events[-1])
+                assert event.code == "DUPLICATE_AGENT_CONFLICT" and event.severity == "CRITICAL" and event.source == A
                 with pytest.raises(ConnectionClosed):
                     await ws.recv()
                 assert ws.close_code == 1008
@@ -778,7 +822,7 @@ def test_interrupted_start_never_releases(failure):
                     await e.g.server.nodes[A].control.socket.close()
                     await until(lambda: not e.agents[A].active)
                 elif failure == "emergency":
-                    assert (await e.g.link.emergency(A, "DEVICE", "hold"))["status"] == "ACCEPTED"
+                    assert (await e.g.link.emergency(A, "DEVICE", "hold"))["outcome"] == "ACCEPTED"
                 else:
                     task.cancel()
                     with pytest.raises(asyncio.CancelledError):
@@ -821,8 +865,8 @@ def test_stopping_holds_lock_until_ground_reaped():
                 assert busy.value.body["error_code"] == 5001
                 # run.stop 已撤权，旧任务范围急停不能变成设备级指令。
                 reply = await e.g.link.emergency(A, "TASK", "land", run.run_id)
-                assert reply["status"] == "REJECTED" and reply["error_code"] == 6005
-                assert (await e.g.link.emergency(A, "DEVICE", "hold"))["status"] == "ACCEPTED"
+                assert reply["outcome"] == "REJECTED" and reply["error_code"] == 6005
+                assert (await e.g.link.emergency(A, "DEVICE", "hold"))["outcome"] == "ACCEPTED"
                 assert run.status == "STOPPING"
             finally:
                 release.set()
@@ -845,7 +889,7 @@ def test_emergency_measurements_and_unknown_not_retried():
             with pytest.raises(GroundError) as error:
                 await link.emergency(A, "TASK", "hold", "stale")
             assert error.value.body["error_code"] == 6001 and agent.active == run.run_id
-            assert (await link.emergency(B, "DEVICE", "hold"))["status"] == "NOT_SENT"
+            assert (await link.emergency(B, "DEVICE", "hold"))["outcome"] == "NOT_SENT"
             calls = []
 
             async def timeout():
@@ -854,12 +898,14 @@ def test_emergency_measurements_and_unknown_not_retried():
                 raise TimeoutError
 
             agent.adapter.emergency_hold = timeout
-            reply = await link.emergency(A, "TASK", "hold", run.run_id)
-            assert reply["status"] == "TIMEOUT_UNKNOWN" and calls == [None]
+            reply = await e.api(f"agents/{A}/emergency", dict(scope="TASK", action="hold", target_run_id=run.run_id))
+            assert reply["outcome"] == "TIMEOUT_UNKNOWN" and calls == [None]
             await until(lambda: run.status == "STOPPED" and run.run_id not in agent.supervisor.children)
             await e.clean()
             events = list(e.g.store.recent_events)
-            decision = next(x for x in events if x["code"] == "EMERGENCY_DECISION" and x["agent_id"] == A)
+            for event in events:
+                SystemEvent.model_validate(event)
+            decision = next(x["detail"] for x in events if x["code"] == "EMERGENCY_DECISION" and x["detail"]["agent_id"] == A)
             assert decision["outcome"] == "TIMEOUT_UNKNOWN" and decision["decision_ms"] >= 0
             revoked = next(x for x in events if x["code"] == "EMERGENCY_TRIGGERED")
             assert revoked["detail"]["cmd_id"] == decision["cmd_id"]
@@ -870,5 +916,119 @@ def test_emergency_measurements_and_unknown_not_retried():
                        and x["severity"] == "CRITICAL" for x in events)
             assert calls == [None] and agent.motion.state == "DETACHED"
             await e.s.stop(service.run_id)
+
+    asyncio.run(scenario())
+
+
+async def denied_api(e, status, path, data=None, **kwargs):
+    with pytest.raises(HTTPError) as error:
+        await e.api(path, data, **kwargs)
+    assert error.value.code == status
+    body = json.load(error.value)
+    assert set(body) == {"error_code", "reason", "message", "detail"}
+    assert e.config.operator_token not in json.dumps(body)
+    return body
+
+
+def test_rest_preflight_and_double_start():
+    async def scenario():
+        async with lab((A,)) as e:
+            body = dict(package_id=CENTRAL, version="1.0.0", participants=[A])
+            for path in ("runs", "runs/preflight"):
+                assert (await denied_api(e, 409, path, dict(body, version="bad")))["error_code"] == 4003
+                bad = dict(body, operator_token=e.config.operator_token)
+                assert (await denied_api(e, 422, path, bad))["error_code"] == 1001
+            for frame, code in (("BAD", 1003), ("LOCAL_ENU", 1002)):
+                spatial = dict(type="point", frame=frame, points=[])
+                err = await denied_api(e, 422, "runs/preflight", dict(body, inputs=dict(spatial=spatial)))
+                assert err["error_code"] == code
+            origin = dict(lat_deg=30.0, lon_deg=120.0, alt_amsl_m=5.0)
+            spatial = dict(type="none", frame="WGS84", points=[])
+            check = await e.api("runs/preflight", dict(body, inputs=dict(spatial=spatial), enu_origin=origin))
+            assert check["locked_enu_origin"] == origin and not check["missing_capabilities"]
+            assert (await denied_api(e, 404, "runs/stale/stop", {}))["reason"] == "RUN_NOT_ACTIVE"
+            assert e.s.current_main_run is None
+            gate = asyncio.Event()
+            original = e.s.startup
+
+            async def delayed(*args):
+                await gate.wait()
+                await original(*args)
+
+            e.s.startup = delayed
+            replies = await asyncio.gather(e.api("runs", body), e.api("runs", body), return_exceptions=True)
+            success, = [r for r in replies if isinstance(r, dict)]
+            conflict, = [r for r in replies if isinstance(r, HTTPError)]
+            assert conflict.code == 409 and json.load(conflict)["error_code"] == 5001
+            assert success["status"] == (await e.api("state"))["current_main_run"]["status"] == "STARTING"
+            stop = await e.api("runs/" + success["run_id"] + "/stop", method="POST")
+            assert stop["status"] == "STOPPING"
+            await until(lambda: e.s.current_main_run.status == "STOPPED")
+            assert not e.agents[A].active
+
+    asyncio.run(scenario())
+
+
+def test_rest_emergency_isolation_and_resume():
+    async def scenario():
+        async with lab() as e:
+            path = f"agents/{A}/emergency"
+            body = dict(scope="DEVICE", action="hold", reason="test")
+            for invalid in (dict(body, scope="TASK"), dict(body, target_run_id="run"), dict(body, action="go")):
+                assert (await denied_api(e, 422, path, invalid))["error_code"] == 1001
+            for action in ("emergency", "resume"):
+                err = await denied_api(e, 404, f"agents/{C}/{action}", body if action == "emergency" else {})
+                assert err["reason"] == "AGENT_NOT_FOUND"
+            err = await denied_api(e, 409, f"agents/{A}/resume", method="POST")
+            assert err["error_code"] == 6001
+            created = await e.api("devices", dict(agent_id=C, device_token="new-secret"))
+            assert created == dict(agent_id=C, device_id="dev-sim03", source_type="sim", device_type="uav", registered=True)
+            assert (await e.api(f"agents/{C}/emergency", body))["outcome"] == "NOT_SENT"
+            service = await e.s.start(SERVICE, [A, B])
+            await until(lambda: len(e.g.link.state.service_instances) == 2)
+            run = await e.s.start(PATROL, [A, B])
+            await until(lambda: len(run.node_results) == 2)
+            assert (await denied_api(e, 409, f"agents/{A}/resume", {}))["error_code"] == 6003
+            primitive = dict(package_id="pkg.builtin.waypoint", version="1.0.0",
+                             capability="control.l2_waypoint", enabled=False)
+            assert (await denied_api(e, 409, f"agents/{A}/primitives", primitive))["error_code"] == 5001
+            e.agents[B].adapter.set_emergency_behavior("reject")
+            task = dict(body, scope="TASK", target_run_id=run.run_id)
+            results = await asyncio.gather(e.api(path, task), e.api(f"agents/{B}/emergency", task))
+            assert [(r["agent_id"], r["outcome"]) for r in results] == [(A, "ACCEPTED"), (B, "REJECTED")]
+            assert results[0]["cmd_id"] != results[1]["cmd_id"]
+            assert results[1]["error_code"] == 2003
+            await until(lambda: run.status == "STOPPED")
+            await e.s.stop(service.run_id)
+
+    asyncio.run(scenario())
+
+
+def test_rest_primitive_recheck_and_failed_service():
+    async def scenario():
+        async with lab((A,)) as e:
+            package = e.g.registry.packages[CENTRAL]
+            package.manifest.components.ground.required_capabilities.append("control.l2_waypoint")
+            body = dict(package_id=CENTRAL, version="1.0.0", participants=[A])
+            primitive = dict(package_id="pkg.builtin.waypoint", version="1.0.0", capability="control.l2_waypoint")
+            path = f"agents/{A}/primitives"
+            await e.api(path, dict(primitive, enabled=False))
+            check = await e.api("runs/preflight", body)
+            assert check["suggested_actions"] == [dict(action_type="activate_primitive", agent_id=A,
+                                                       package_id=primitive["package_id"], version="1.0.0")]
+            await e.api(path, dict(primitive, enabled=True))
+            assert (await e.api("runs/preflight", body))["ok"]
+
+            async def fail(*args):
+                raise RuntimeError("test launch failure")
+
+            e.agents[A].supervisor.launch = fail
+            service = await e.api("runs", dict(body, package_id=SERVICE))
+            key = service["run_id"]
+            await until(lambda: key not in e.s.active_services)
+            events = (await e.api("state"))["recent_events"]
+            failures = [x for x in events if x["run_id"] == key and x["code"] == "START_FAILED"]
+            assert len(failures) == 1 and failures[0]["detail"]["error_code"] == 3003
+            assert (await e.api(f"runs/{key}/stop", {}))["status"] == "FAILED"
 
     asyncio.run(scenario())

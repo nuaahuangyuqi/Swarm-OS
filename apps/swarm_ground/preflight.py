@@ -1,17 +1,19 @@
 """只读预检。返回的输入快照在创建 Run 时复用。"""
 from pydantic import ValidationError
 
+from swarm_common.errors import ErrorCode
 from swarm_common.coords import ENUOrigin
 from swarm_common.models import RunInputs
 
 
 class GroundError(Exception):
-    def __init__(self, code, message, **details):
+    def __init__(self, code, message, *, reason=None, **details):
         super().__init__(message)
-        self.body = dict(ok=False, error_code=code, message=message, **details)
+        self.body = dict(error_code=code, reason=reason or ErrorCode(code).name,
+                         message=message, detail=details or None)
 
 
-def preflight(registry, agents, package_id, agent_ids, inputs=None, enu_origin=None):
+def preflight(registry, agents, package_id, agent_ids, inputs=None, enu_origin=None, version=None):
     if not agent_ids or len(set(agent_ids)) != len(agent_ids):
         raise GroundError(1001, "设备列表为空或有重复")
     for name in agent_ids:
@@ -29,6 +31,8 @@ def preflight(registry, agents, package_id, agent_ids, inputs=None, enu_origin=N
     if not pkg:
         raise GroundError(4001, "算法包未注册")
     m = pkg.manifest
+    if version is not None and version != m.version:
+        raise GroundError(4003, "请求版本与登记版本不一致")
     if m.kind == "primitive":
         raise GroundError(1001, "原语须通过设备激活接口启用")
     installed = {name: {p["package_id"]: p for p in agents[name]["installed_packages"]} for name in agent_ids}
@@ -51,33 +55,40 @@ def preflight(registry, agents, package_id, agent_ids, inputs=None, enu_origin=N
     try:
         parsed = RunInputs.model_validate(raw)
     except ValidationError as exc:
-        raise GroundError(1002 if exc.errors()[0]["loc"][0] == "spatial" else 1001, "空间输入或参数无效") from exc
+        loc = exc.errors()[0]["loc"]
+        if loc == ("spatial", "frame") and isinstance(raw["spatial"].get("frame"), str):
+            raise GroundError(1003, "不支持的坐标系") from exc
+        raise GroundError(1002 if loc[:1] == ("spatial",) else 1001, "空间输入或参数无效") from exc
     if parsed.spatial.type != m.inputs.spatial_type:
         raise GroundError(1002, "空间输入类型与清单不符")
     parsed.params = {**m.inputs.default_params, **parsed.params}
     origin = None
-    if parsed.spatial.frame == "WGS84":
+    if enu_origin is not None or parsed.spatial.frame == "WGS84":
         first = agents[agent_ids[0]]["telemetry"]
         try:
             origin = ENUOrigin.model_validate(enu_origin if enu_origin is not None else
-                                              dict(lat_deg=first["lat_deg"], lon_deg=first["lon_deg"]))
+                                              dict(lat_deg=first.get("lat_deg"), lon_deg=first.get("lon_deg"),
+                                                   alt_amsl_m=first.get("alt_amsl_m")))
         except ValidationError as exc:
             raise GroundError(1002, "需要有效的 WGS84 原点") from exc
 
     # 仅集中式由地面组件代参与设备声明能力。其他模式按端侧组件核验。
     component = m.components.ground if m.decision_mode == "centralized" else m.components.agent
     required = set(component.required_capabilities) if component else set()
-    suggestions = []
+    missing, suggestions = [], []
     for name in agent_ids:
         for tag in sorted(required.difference(agents[name]["effective_capabilities"])):
             choices = registry.providers(tag, installed[name])
             if not choices:
                 raise GroundError(3001, "缺少可用能力", agent_id=name, capability=tag)
+            missing.append(dict(agent_id=name, capability=tag))
             for choice in choices:
                 provider = choice.manifest
-                suggestions.append(dict(agent_id=name, capability=tag, package_id=provider.package_id,
-                                        version=provider.version, action="run.start" if provider.kind == "service"
-                                        else "primitive.activate"))
+                action = "start_service" if provider.kind == "service" else "activate_primitive"
+                suggestion = dict(agent_id=name, package_id=provider.package_id,
+                                  version=provider.version, action_type=action)
+                if suggestion not in suggestions:
+                    suggestions.append(suggestion)
     if suggestions:
-        raise GroundError(3002, "需先启动服务或激活原语", suggested_actions=suggestions)
+        raise GroundError(3002, "需先启动服务或激活原语", missing_capabilities=missing, suggested_actions=suggestions)
     return parsed, origin, hashes

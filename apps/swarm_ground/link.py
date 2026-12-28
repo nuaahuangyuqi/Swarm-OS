@@ -31,21 +31,24 @@ class GroundLink:
         self.identity = {}
         self.last_seen = {}
         self.emergency_seq = Counter()
+        self.emergencies = {}
         self.cmd_seq = Counter()
         self.scheduler = None
 
     def register(self, name, token, metadata):
         if name in self.nodes:
-            raise GroundError(1001, "代理 ID 已登记", agent_id=name)
+            raise GroundError(None, "代理 ID 已登记", reason="DEVICE_EXISTS", agent_id=name)
         node = self.server.session_class(name, token, self.server.config)
         node.trace = self.trace
         self.nodes[name] = node
         self.metadata[name] = metadata
 
-    async def disconnect(self, node, *, remove=False):
+    async def disconnect(self, node, *, remove=False, reason=""):
         # 首次 await 前解除旧通道引用，避免重连覆盖或旧回调写入新会话。
         channels = [ch for ch in (node.control, node.stream) if ch and not ch.closed]
         node.control = node.stream = None
+        if channels:
+            self.store.event(dict(code="AGENT_OFFLINE", source=node.name, title="代理连接已断开", reason=reason))
         for ch in channels:
             ch.close()
         if remove:
@@ -165,6 +168,8 @@ class GroundLink:
                     and msg.msg_type == request.msg_type + "_ack"
                     and msg.payload.get("run_id") == request.run_id):
                 if request.msg_type == "primitive.activate" and msg.payload["status"] == "ACCEPTED":
+                    if node.sync:
+                        node.sync.effective_capabilities = msg.payload["effective_capabilities"]
                     for package in self.installed[name]:
                         if package["package_id"] == request.payload["package_id"]:
                             package["active_as_primitive"] = request.payload["enabled"]
@@ -210,48 +215,62 @@ class GroundLink:
                       capability=capability, action=action, params=params)
         return await node.request(cmd)
 
-    async def emergency(self, name, scope, action, run_id=None):
+    async def emergency(self, name, scope, action, target_run_id=None, reason=None):
         started = time.monotonic()
         node = self.nodes.get(name)
         run = self.scheduler.current_main_run
         involved = (run is not None and run.status in ("STARTING", "RUNNING", "STOPPING")
                     and name in run.participants)
-        if scope == "TASK" and (not involved or run_id != run.run_id):
+        if scope == "TASK" and (not involved or target_run_id != run.run_id):
             raise GroundError(6001, "急停任务不匹配")
 
-        def record(outcome, cmd_id=None):
+        cmd_id = uid("cmd")
+
+        def record(outcome):
             self.store.event(dict(code="EMERGENCY_DECISION", timestamp_ms=now_ms(), agent_id=name,
                                   run_id=run.run_id if involved else None, cmd_id=cmd_id, scope=scope,
                                   outcome=outcome, decision_ms=(time.monotonic() - started) * 1000))
 
         if not node or not node.online or node.control.closed or node.conflict:
             record("NOT_SENT")
-            return dict(status="NOT_SENT", error_code=2001)
+            return dict(agent_id=name, cmd_id=cmd_id, outcome="NOT_SENT", error_code=2001, message="急停未发送")
         ch = node.control
         self.emergency_seq[name] += 1
-        target = run_id if scope == "TASK" else None
-        body = Emergency(scope=scope, action=action, target_run_id=target, cmd_id=uid("cmd"),
+        target = target_run_id if scope == "TASK" else None
+        body = Emergency(scope=scope, action=action, target_run_id=target, cmd_id=cmd_id, reason=reason,
                          link_session_id=ch.conn_id, expected_boot_id=node.boot,
                          context_epoch=node.epoch, emergency_seq=self.emergency_seq[name])
         msg = Envelope(sender="ground", target=name, run_id=target,
                        msg_type="control.emergency", payload=body.model_dump())
         # P0 先发，避免普通 stop 抢先改变授权版本。等待期间禁止启动提交和 P3 抢占。
-        previous = run.status if involved else None
-        if previous in ("STARTING", "RUNNING"):
+        # 同一任务多机急停共享停机判据，回执仍逐机返回。最后一机明确拒执前不可恢复运行。
+        if involved and run.status in ("STARTING", "RUNNING"):
+            self.emergencies[run.run_id] = dict(pending=set(), stop=run.status == "STARTING")
             run.status = "STOPPING"
+            self.scheduler.event(run)
+        group = self.emergencies.get(run.run_id) if involved else None
+        if group:
+            group["pending"].add(cmd_id)
+        reply = None
         try:
             reply = await ch.calls.request(msg, ch, node.config.rpc_timeout_ms)
-        except asyncio.CancelledError:
-            if previous in ("STARTING", "RUNNING"):
-                self.scheduler.finish(run, "STOPPED")
-            raise
-        record(reply.outcome, body.cmd_id)
-        if previous in ("STARTING", "RUNNING") and run.status == "STOPPING":
-            if previous == "STARTING" or reply.outcome in ("ACCEPTED", "TIMEOUT_UNKNOWN") or reply.error_code == 2003:
-                self.scheduler.finish(run, "STOPPED")
-            elif run.run_id not in self.scheduler.stopping:
-                run.status = previous
+        finally:
+            if group:
+                group["pending"].remove(cmd_id)
+                if reply is None or reply.outcome in ("ACCEPTED", "TIMEOUT_UNKNOWN") or reply.error_code == 2003:
+                    group["stop"] = True
+                if not group["pending"]:
+                    del self.emergencies[run.run_id]
+                    if group["stop"]:
+                        self.scheduler.finish(run, "STOPPED")
+                    elif run.status == "STOPPING" and run.run_id not in self.scheduler.stopping:
+                        run.status = "RUNNING"
+                        self.scheduler.event(run)
+        record(reply.outcome)
+        message = reply.message
         if reply.outcome == "TIMEOUT_UNKNOWN":
+            message = "急停结果未知，请立即核对设备遥测"
             self.store.event(dict(code="EMERGENCY_TIMEOUT", severity="CRITICAL", agent_id=name,
-                                  timestamp_ms=now_ms(), message="急停结果未知，请核对设备遥测"))
-        return reply.ack.wire() if reply.ack else dict(status=reply.outcome)
+                                  timestamp_ms=now_ms(), message=message, cmd_id=cmd_id))
+        return dict(agent_id=name, cmd_id=cmd_id, outcome=reply.outcome, error_code=reply.error_code,
+                    message=message or (reply.ack.reason if reply.ack else None) or reply.outcome)

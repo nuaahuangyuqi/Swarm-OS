@@ -95,6 +95,7 @@ class GroundServer:
         for node in self.nodes.values():
             node.trace = on_trace
         self.events = deque(maxlen=500)
+        self.on_event = noop
         self.app.websocket("/ws/control")(self.control)
         self.app.websocket("/ws/stream")(self.stream)
 
@@ -137,6 +138,8 @@ class GroundServer:
             restarted = node.boot is not None and node.boot != hello.agent_boot_id
             if not node.register(hello.agent_boot_id):
                 self.events.append("DUPLICATE_AGENT_CONFLICT")
+                self.on_event(dict(code="DUPLICATE_AGENT_CONFLICT", severity="CRITICAL",
+                                   source=node.name, title="重复代理身份冲突"))
                 await self.reject_hello(ws, msg, "DUPLICATE_AGENT_CONFLICT")
                 return
         except (ValueError, TimeoutError):
@@ -203,6 +206,7 @@ class GroundServer:
             ch.close()
             if node.control is ch:
                 node.control = None
+                self.on_event(dict(code="AGENT_OFFLINE", severity="WARN", source=node.name, title="代理控制连接断开"))
 
     async def stream(self, ws: WebSocket):
         await ws.accept()

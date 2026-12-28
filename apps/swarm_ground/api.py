@@ -1,57 +1,73 @@
 import secrets
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException
-from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi import APIRouter, Depends, Header
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
+from starlette.exceptions import HTTPException
 
 from swarm_common import AgentID, Wire
+from swarm_common.models import PrimitiveActivate
 
 from .preflight import GroundError
 
 
 class DeviceUpdate(Wire):
-    device_id: str | None = None
-    adapter_type: str | None = None
+    device_id: str | None = Field(default=None, min_length=1)
+    device_type: str | None = Field(default=None, min_length=1)
     source_type: Literal["sim", "real"] | None = None
-    endpoint: str | None = None
     device_token: str | None = Field(default=None, exclude=True, repr=False)
 
     @field_validator("device_token")
     @classmethod
     def valid_token(cls, value):
-        # GroundServer 使用 compare_digest 比较字符串，只支持 ASCII。
         if not value or not value.strip() or not value.isascii():
             raise ValueError("需要非空 ASCII 凭据")
         return value
+
+    @model_validator(mode="after")
+    def nonempty(self):
+        if not self.model_fields_set or any(getattr(self, k) is None for k in self.model_fields_set):
+            raise ValueError("请提供有效的设备字段")
+        return self
 
 
 class DeviceCreate(DeviceUpdate):
     agent_id: AgentID
     device_token: str = Field(exclude=True, repr=False)
+    device_type: str = Field(default="uav", min_length=1)
+    source_type: Literal["sim", "real"] = "sim"
 
 
 class Start(Wire):
     package_id: str
-    agent_ids: list[AgentID]
+    version: str
+    participants: list[AgentID]
     inputs: dict | None = None
     enu_origin: dict | None = None
+
+
+class Reason(Wire):
+    reason: str = ""
 
 
 class EmergencyRequest(Wire):
     scope: Literal["DEVICE", "TASK"]
     action: Literal["land", "hold"]
-    run_id: str | None = None
+    target_run_id: str | None = Field(default=None, min_length=1)
+    reason: str | None = None
+
+    @model_validator(mode="after")
+    def check_target(self):
+        if (self.scope == "TASK") != (self.target_run_id is not None):
+            raise ValueError("仅任务级急停必须提供 target_run_id")
+        return self
 
 
-class PrimitiveRequest(Wire):
-    package_id: str
-    capability: str
-    version: str
-    enabled: bool
+class Resume(Wire):
+    run_id: str | None = Field(default=None, min_length=1)
 
 
 def mount(ground):
@@ -62,18 +78,37 @@ def mount(ground):
 
     def authenticate(authorization: str = Header("")):
         if not secrets.compare_digest(authorization.encode(), f"Bearer {config.operator_token}".encode()):
-            raise HTTPException(401, "无效的操作员凭据", headers={"WWW-Authenticate": "Bearer"})
+            raise HTTPException(401, headers={"WWW-Authenticate": "Bearer"})
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request, exc):
+        reason = {401: "UNAUTHORIZED", 404: "AGENT_NOT_FOUND"}.get(exc.status_code, "HTTP_ERROR")
+        return JSONResponse(dict(error_code=None, reason=reason, message=str(exc.detail), detail=None),
+                            status_code=exc.status_code, headers=exc.headers)
 
     @app.exception_handler(GroundError)
     async def failure(request, exc):
-        return JSONResponse(exc.body, status_code=409)
+        code = exc.body["error_code"]
+        if code in (1001, 1002, 1003):
+            status = 422
+        elif code in (4001, 5002):
+            status = 404
+        elif code in (3003, 5003):
+            status = 503
+        else:
+            status = 409
+        return JSONResponse(exc.body, status_code=status)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_input(request, exc):
-        # 默认 422 可能包含整个输入对象，不能回显设备凭据。
-        if request.url.path.startswith("/api/devices"):
-            return JSONResponse({"detail": "设备参数无效，请检查代理 ID、类型和非空 ASCII 凭据"}, status_code=422)
-        return await request_validation_exception_handler(request, exc)
+        # 所有路径均禁止回显校验器携带的原始输入。
+        if any(error["loc"][:2] == ("body", "enu_origin") for error in exc.errors()):
+            return await failure(request, GroundError(1002, "原点参数无效"))
+        return await failure(request, GroundError(1001, "请求参数无效"))
+
+    @app.exception_handler(Exception)
+    async def internal_error(request, exc):
+        return JSONResponse(GroundError(5003, "内部执行异常").body, status_code=500)
 
     api = APIRouter(prefix="/api", dependencies=[Depends(authenticate)])
     scheduler, link = ground.scheduler, ground.link
@@ -83,32 +118,35 @@ def mount(ground):
             raise HTTPException(404, "未知设备")
         return link.nodes[agent_id]
 
-    @api.post("/devices")
+    @api.post("/devices", status_code=201)
     async def register(body: DeviceCreate):
-        link.register(body.agent_id, body.device_token, body.model_dump(exclude={"agent_id"}, exclude_unset=True))
-        return {"ok": True}
+        metadata = body.model_dump(exclude={"agent_id"})
+        metadata["device_id"] = body.device_id or "dev-" + body.agent_id.removeprefix("agt-")
+        link.register(body.agent_id, body.device_token, metadata)
+        return dict(agent_id=body.agent_id, registered=True, **metadata)
 
     @api.put("/devices/{agent_id}")
     async def update(agent_id: AgentID, body: DeviceUpdate):
         node = device(agent_id)
         link.metadata.setdefault(agent_id, {}).update(body.model_dump(exclude_unset=True))
-        if body.device_token is not None and body.device_token != node.token:
+        rotated = body.device_token is not None and body.device_token != node.token
+        if rotated:
             node.token = body.device_token
             await link.disconnect(node)
-        return {"ok": True}
+        return dict(agent_id=agent_id, updated=True, token_rotated=rotated)
 
     @api.post("/devices/{agent_id}/disconnect")
-    async def disconnect(agent_id: AgentID):
-        await link.disconnect(device(agent_id))
-        return {"ok": True}
+    async def disconnect(agent_id: AgentID, body: Reason = Reason()):
+        await link.disconnect(device(agent_id), reason=body.reason)
+        return dict(agent_id=agent_id, disconnected=True)
 
     @api.delete("/devices/{agent_id}")
     async def remove(agent_id: AgentID):
         node = device(agent_id)
         if agent_id in link.state.cleaning or scheduler.uses_device(agent_id):
-            raise GroundError(5001, "设备正在执行任务、运行服务或清理中", agent_id=agent_id)
+            raise GroundError(5001, "设备正在执行任务、运行服务或清理中", reason="DEVICE_BUSY", agent_id=agent_id)
         await link.disconnect(node, remove=True)
-        return {"ok": True}
+        return dict(agent_id=agent_id, deleted=True)
 
     @api.get("/state")
     async def state():
@@ -116,44 +154,61 @@ def mount(ground):
 
     @api.get("/packages")
     async def packages():
-        return dict(packages=ground.registry.list(), installed_packages={
+        return dict(ground_packages=ground.registry.list(), agent_packages={
             name: link.installed.get(name, []) for name, node in link.nodes.items() if node.online})
 
     @api.post("/runs/preflight")
     async def check(body: Start):
         try:
-            scheduler.check(**body.model_dump())
+            _, origin, _ = scheduler.check(**body.model_dump())
         except GroundError as exc:
-            return exc.body
-        return {"ok": True}
+            if exc.body["error_code"] != 3002:
+                raise
+            return dict(ok=False, error_code=3002, locked_enu_origin=None, message=str(exc), **exc.body["detail"])
+        return dict(ok=True, error_code=None, locked_enu_origin=origin, missing_capabilities=[],
+                    suggested_actions=[], message="预检通过")
 
-    @api.post("/runs")
+    @api.post("/runs", status_code=201)
     async def start(body: Start):
-        return await scheduler.start(**body.model_dump())
+        return await scheduler.start(**body.model_dump(), wait=False)
 
     @api.post("/runs/{run_id}/stop")
-    async def stop(run_id: str):
-        return await scheduler.stop(run_id)
+    async def stop(run_id: str, body: Reason = Reason()):
+        return await scheduler.stop(run_id, body.reason, wait=False)
 
     @api.post("/agents/{agent_id}/emergency")
-    async def emergency(agent_id: str, body: EmergencyRequest):
+    async def emergency(agent_id: AgentID, body: EmergencyRequest):
+        device(agent_id)
         return await link.emergency(agent_id, **body.model_dump())
 
     @api.post("/agents/{agent_id}/resume")
-    async def resume(agent_id: str):
-        result = await link.command(agent_id, scheduler.current_main_run, "control.basic", "resume", {})
-        return result.ack.wire() if result.ack else dict(status=result.outcome)
+    async def resume(agent_id: AgentID, body: Resume = Resume()):
+        node = device(agent_id)
+        run = scheduler.current_main_run
+        if (node.sync and node.sync.control_state == "DETACHED") or (node.latest and node.latest["rc_override"]):
+            raise GroundError(2004, "已脱离控制或飞手接管", control_state=node.sync.control_state if node.sync else None)
+        if not run or run.status != "RUNNING" or (body.run_id is not None and body.run_id != run.run_id):
+            raise GroundError(6001, "当前设备未获本任务授权")
+        result = await link.command(agent_id, run, "control.basic", "resume", {})
+        if result.outcome == "REJECTED":
+            raise GroundError(result.error_code or 2003, result.message or "恢复条件不满足")
+        if result.outcome == "NOT_SENT":
+            raise GroundError(2001, "恢复指令未发送")
+        return dict(agent_id=agent_id, outcome=result.outcome, error_code=result.error_code, message=result.message)
 
     @api.post("/agents/{agent_id}/primitives")
-    async def primitive(agent_id: str, body: PrimitiveRequest):
-        return await link.rpc(agent_id, "primitive.activate", None, **body.model_dump())
+    async def primitive(agent_id: AgentID, body: PrimitiveActivate):
+        device(agent_id)
+        reply = await link.rpc(agent_id, "primitive.activate", None, **body.model_dump())
+        if reply["status"] != "ACCEPTED":
+            raise GroundError(reply.get("error_code") or 5003, "原语切换失败")
+        return dict(agent_id=agent_id, status=reply["status"], effective_capabilities=reply["effective_capabilities"])
 
     @api.post("/agents/{agent_id}/clear-conflict")
-    async def clear(agent_id: str):
-        if agent_id not in link.nodes:
-            raise HTTPException(404, "未知设备")
+    async def clear(agent_id: AgentID):
+        device(agent_id)
         ground.server.clear_conflict(agent_id)
-        return {"ok": True}
+        return dict(agent_id=agent_id, conflict_cleared=True)
 
     app.include_router(api)
     app.websocket("/ws/ui")(ground.store.observe)

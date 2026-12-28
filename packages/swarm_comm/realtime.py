@@ -2,9 +2,16 @@
 import asyncio
 import secrets
 from collections import deque
-from time import monotonic
+from time import monotonic, time_ns
 
 from fastapi import WebSocket, WebSocketDisconnect
+
+from swarm_common import uid
+from swarm_common.models import SystemEvent
+
+
+def frame(kind, data):
+    return dict(type=kind, ts_ms=time_ns() // 1_000_000, data=data)
 
 
 class RealtimeStateStore:
@@ -20,20 +27,43 @@ class RealtimeStateStore:
         self.dropped = []
 
     def telemetry(self):
-        return {k: dict(sample=node.latest, rtt_ms=node.control.last_rtt_ms if node.online else None)
-                for k, node in self.agents.items()}
+        batch = {}
+        for name, node in self.agents.items():
+            sample = node.latest or {}
+            batch[name] = dict(agent_online=node.online, device_connected=bool(node.sync and node.sync.device_connected),
+                               telemetry_freshness="FRESH" if node.fresh else "STALE",
+                               control_state=node.sync.control_state if node.sync else "IDLE",
+                               rtt_ms=node.control.last_rtt_ms if node.online else None,
+                               rel_alt_m=sample.get("rel_alt_m"), z_up_m=sample.get("z_up_m"),
+                               flight_mode=sample.get("flight_mode"), flight_health=sample.get("flight_health"))
+        return batch
 
     def snapshot(self):
         if self.snapshot_provider:
             return self.snapshot_provider()
         agents = self.telemetry()
         for name, node in self.agents.items():
-            agents[name].update(online=node.online, state=node.sync.model_dump() if node.sync else None)
+            agents[name].update(telemetry=node.latest, state=node.sync.model_dump() if node.sync else None)
         return dict(agents=agents, current_main_run=self.current_main_run,
                     active_services=self.active_services, recent_events=list(self.recent_events))
 
     def event(self, body):
-        item = dict(body, recorded=monotonic())
+        # 地面调度和实验事件的业务字段归入 detail，端侧正式事件沿用原 ID 和时间。
+        fields = {k: v for k, v in body.items() if k in SystemEvent.model_fields}
+        extra = {k: v for k, v in body.items() if k not in SystemEvent.model_fields and k != "recorded"}
+        if extra:
+            detail = fields.get("detail")
+            if isinstance(detail, str):
+                extra["detail"] = detail
+            elif detail:
+                extra.update(detail)
+            fields["detail"] = extra
+        fields.setdefault("event_id", uid("evt"))
+        fields.setdefault("timestamp_ms", time_ns() // 1_000_000)
+        fields.setdefault("source", "ground")
+        fields.setdefault("severity", "INFO")
+        fields.setdefault("title", body.get("message") or str(body["code"]))
+        item = SystemEvent.model_validate(fields).model_dump()
         self.recent_events.append(item)
         for ws, queue in list(self.clients.items()):
             if queue.full():
@@ -44,7 +74,11 @@ class RealtimeStateStore:
     def disconnect(self, ws, reason):
         if ws in self.clients:
             self.clients.pop(ws)
-            transport = ws.scope["transport"]
+            transport = ws.scope.get("transport")
+            if transport is None:
+                self.dropped.append((reason, 0))
+                asyncio.create_task(ws.close(1013))
+                return
             self.dropped.append((reason, transport.get_write_buffer_size()))
             transport.abort()
 
@@ -58,7 +92,7 @@ class RealtimeStateStore:
                 return await ws.close(1008)
             queue = asyncio.Queue(maxsize=128)
             self.clients[ws] = queue
-            await ws.send_json(dict(msg_type="ui.snapshot", payload=self.snapshot()))
+            await asyncio.wait_for(ws.send_json(frame("ui.snapshot", self.snapshot())), 0.5)
             deadline = monotonic() + 0.125
             while ws in self.clients:
                 # 事件随到随发。到下一批遥测的时间独立计时，避免持续事件挤掉遥测。
@@ -67,9 +101,9 @@ class RealtimeStateStore:
                         if monotonic() >= deadline:
                             raise TimeoutError
                         event = await queue.get()
-                    packet = dict(msg_type="ui.event", payload=event)
+                    packet = frame("ui.event", event)
                 except TimeoutError:
-                    packet = dict(msg_type="ui.telemetry_batch", payload=self.telemetry())
+                    packet = frame("ui.telemetry_batch", self.telemetry())
                     deadline = monotonic() + 0.125
                 await asyncio.wait_for(ws.send_json(packet), 0.5)
         except TimeoutError:

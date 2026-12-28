@@ -275,7 +275,9 @@ def test_origins(origins):
         if origin == "bad":
             ws.close.assert_awaited_once_with(1008)
         else:
-            assert ws.send_json.call_args.args[0]["payload"] == store.snapshot()
+            frame = ws.send_json.call_args.args[0]
+            assert frame["type"] == "ui.snapshot" and isinstance(frame["ts_ms"], int)
+            assert frame["data"] == store.snapshot()
 
 
 def test_release_is_bound_to_current_activation():
