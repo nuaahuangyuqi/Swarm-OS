@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "msg_id": "msg-000000000004",
+  "reply_to": "msg-000000000003",
+  "msg_type": "ground.hello_ack",
+  "timestamp_ms": 1798457400004,
+  "sender": "ground",
+  "target": "agt-sim01",
+  "run_id": null,
+  "payload": {
+    "accepted": false,
+    "ground_boot_id": "gboot-010203040506",
+    "link_session_id": "",
+    "reconcile_action": "REVOKE_AND_STOP",
+    "expected_run_id": null,
+    "server_time_ms": 1798457400004,
+    "heartbeat_interval_ms": 500,
+    "reason": "AUTH_FAILED"
+  }
+}

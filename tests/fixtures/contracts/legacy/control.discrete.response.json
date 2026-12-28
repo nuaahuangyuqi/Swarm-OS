@@ -1,0 +1,17 @@
+{
+  "schema_version": "1.0",
+  "msg_id": "msg-00000000000d",
+  "reply_to": "msg-00000000000c",
+  "msg_type": "control.ack",
+  "timestamp_ms": 1798457400013,
+  "sender": "agt-sim01",
+  "target": "ground",
+  "run_id": "run-abcdef123456",
+  "payload": {
+    "cmd_id": "cmd-010203040506",
+    "status": "ACCEPTED",
+    "error_code": null,
+    "message": "",
+    "timestamp_ms": 1798457400013
+  }
+}

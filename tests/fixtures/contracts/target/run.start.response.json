@@ -1,0 +1,16 @@
+{
+  "schema_version": "1.0",
+  "msg_id": "msg-000000000006",
+  "reply_to": "msg-000000000005",
+  "msg_type": "run.start_ack",
+  "timestamp_ms": 1798457400006,
+  "sender": "agt-sim01",
+  "target": "ground",
+  "run_id": "run-20261228-113000-a3f2",
+  "payload": {
+    "run_id": "run-20261228-113000-a3f2",
+    "status": "READY",
+    "context_epoch": 2,
+    "instance_status": "STARTING"
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "schema_version": "1.0",
+  "msg_id": "msg-000000000004",
+  "reply_to": null,
+  "msg_type": "run.start",
+  "timestamp_ms": 1798457400004,
+  "sender": "ground",
+  "target": "agt-sim01",
+  "run_id": "run-abcdef123456",
+  "payload": {
+    "run_id": "run-abcdef123456",
+    "kind": "main_task",
+    "package_id": "pkg.mock.patrol",
+    "version": "1.0.0",
+    "manifest_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "component_hashes": {
+      "agent": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "component_role": "agent",
+    "grant_control": true,
+    "enu_origin": null,
+    "inputs": {
+      "spatial": {
+        "type": "none",
+        "frame": "LOCAL_ENU",
+        "points": []
+      },
+      "params": {}
+    },
+    "peers": [
+      "agt-sim01",
+      "agt-sim02"
+    ]
+  }
+}

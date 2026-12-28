@@ -1,0 +1,62 @@
+{
+  "schema_version": "1.0",
+  "msg_id": "msg-000000000005",
+  "reply_to": null,
+  "msg_type": "run.start",
+  "timestamp_ms": 1798457400005,
+  "sender": "ground",
+  "target": "agt-sim01",
+  "run_id": "run-20261228-113000-a3f2",
+  "payload": {
+    "run_id": "run-20261228-113000-a3f2",
+    "kind": "main_task",
+    "package_id": "pkg.mock.patrol",
+    "version": "1.0.0",
+    "manifest_hash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "component_hashes": {
+      "agent": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    "component_role": "agent",
+    "grant_control": true,
+    "enu_origin": null,
+    "inputs": {
+      "spatial": {
+        "type": "none",
+        "frame": "LOCAL_ENU",
+        "points": []
+      },
+      "params": {}
+    },
+    "peers": [
+      "agt-sim02"
+    ],
+    "participants": [
+      "agt-sim01",
+      "agt-sim02"
+    ],
+    "capabilities": {
+      "agt-sim01": [
+        "control.basic",
+        "vision.target"
+      ],
+      "agt-sim02": [
+        "control.basic",
+        "vision.target"
+      ]
+    },
+    "device_profiles": {
+      "agt-sim01": {
+        "agent_id": "agt-sim01",
+        "source_type": "sim",
+        "device_type": "uav",
+        "adapter_type": "sim"
+      },
+      "agt-sim02": {
+        "agent_id": "agt-sim02",
+        "source_type": "sim",
+        "device_type": "uav",
+        "adapter_type": "sim"
+      }
+    }
+  }
+}

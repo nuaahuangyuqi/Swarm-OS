@@ -1,0 +1,17 @@
+{
+  "schema_version": "1.0",
+  "msg_id": "msg-000000000010",
+  "reply_to": "msg-00000000000f",
+  "msg_type": "control.ack",
+  "timestamp_ms": 1798457400016,
+  "sender": "agt-sim01",
+  "target": "ground",
+  "run_id": "run-20261228-113000-a3f2",
+  "payload": {
+    "cmd_id": "cmd-010203040507",
+    "status": "REJECTED",
+    "error_code": 1001,
+    "message": "INVALID_SCHEMA",
+    "timestamp_ms": 1798457400016
+  }
+}

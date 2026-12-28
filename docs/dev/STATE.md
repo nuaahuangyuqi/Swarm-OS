@@ -2,7 +2,7 @@
 
 - **代码基线**：Git `c23257111c4ff2a6d738848ef6860fc4143358ea`（`tests/unit + integration` 基线 75 passed，`run_m4.py smoke` 通过）
 - **当前阶段**：阶段 1 · 启动与保护（首个退出目标：任一必需节点未完成放行前，全队零有效运动输出）
-- **当前批次**：`Batch 01` 待启动（目标：`T01`）
+- **当前批次**：`Batch 02` 待派单（建议目标：`T02` + `T03`）
 - **外部真机基线**：`the-ninth-moon/drone_ws` — ROS 1 `master · v2.1-ros1`（优先）/ ROS 2 `ros2-humble · v2.1-ros2`（预留）
 - **排除范围**：`web_ui` 前端实现延期；不引入 `drone_server` UDP v2.1 与 `sim_uav`；不改 `docs/m4_experiments/` 历史报告
 
@@ -22,7 +22,7 @@
 ## T01–T34 进度总表（明细见 `docs/phase-0-audit.md`）
 
 **节点 1 · 启动与保护**
-- [ ] `T01` P0 基线用例（早放行复现与冻结样例）
+- [x] `T01` P0 基线用例（早放行复现与冻结样例）
 - [ ] `T02` P0 身份与遥测（`device_type`、`FlightHealth`、`DeviceInfo`、`run_id`）
 - [ ] `T03` P0 消息契约（握手拒绝、非法载荷隔离、清残留、`run.start` 三字段）
 - [ ] `T04` P0 清单与按组件预部署（无端侧源码不崩、首节点参考核验）
@@ -66,4 +66,4 @@
 - [ ] `T34` P2 双机联合实飞验收（`FLY`）
 
 ## 下一步
-- 由 Gemini 派发 **Batch 01：`T01`（基线早放行复现夹具与冻结契约样例）**。
+- 由 Gemini 派发 **Batch 02：`T02`（身份与遥测）与 `T03`（消息契约）**（可按体量决定合并或拆分）。

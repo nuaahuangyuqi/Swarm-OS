@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0",
+  "msg_id": "msg-00000000000a",
+  "reply_to": "msg-000000000009",
+  "msg_type": "run.activate_ack",
+  "timestamp_ms": 1798457400010,
+  "sender": "agt-sim01",
+  "target": "ground",
+  "run_id": "run-20261228-113000-a3f2",
+  "payload": {
+    "run_id": "run-20261228-113000-a3f2",
+    "status": "ACTIVATED"
+  }
+}

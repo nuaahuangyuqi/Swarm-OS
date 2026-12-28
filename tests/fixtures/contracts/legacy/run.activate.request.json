@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0",
+  "msg_id": "msg-000000000008",
+  "reply_to": null,
+  "msg_type": "run.activate",
+  "timestamp_ms": 1798457400008,
+  "sender": "ground",
+  "target": "agt-sim01",
+  "run_id": "run-abcdef123456",
+  "payload": {
+    "run_id": "run-abcdef123456",
+    "context_epoch": 2
+  }
+}

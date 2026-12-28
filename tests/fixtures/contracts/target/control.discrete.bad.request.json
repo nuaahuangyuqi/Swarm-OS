@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0",
+  "msg_id": "msg-00000000000f",
+  "reply_to": null,
+  "msg_type": "control.discrete",
+  "timestamp_ms": 1798457400015,
+  "sender": "ground",
+  "target": "agt-sim01",
+  "run_id": "run-20261228-113000-a3f2",
+  "payload": {
+    "run_id": "run-20261228-113000-a3f2",
+    "context_epoch": 2,
+    "cmd_id": "cmd-010203040507",
+    "cmd_seq": 2,
+    "ttl_ms": 1000,
+    "capability": "control.basic",
+    "action": "arm",
+    "timestamp_ms": 1798457400015,
+    "params": []
+  }
+}

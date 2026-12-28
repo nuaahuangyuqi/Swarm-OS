@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0",
+  "msg_id": "msg-000000000003",
+  "reply_to": null,
+  "msg_type": "agent.hello",
+  "timestamp_ms": 1798457400003,
+  "sender": "agt-sim01",
+  "target": "ground",
+  "run_id": null,
+  "payload": {
+    "agent_id": "agt-sim01",
+    "device_token": "invalid-fixture",
+    "device_id": "dev-sim01",
+    "source_type": "sim",
+    "adapter_type": "sim",
+    "agent_boot_id": "aboot-010203040506",
+    "hardware_capabilities": [
+      "control.basic"
+    ],
+    "installed_packages": [],
+    "effective_capabilities": [
+      "control.basic"
+    ],
+    "control_state": "IDLE",
+    "active_run_id": null,
+    "context_epoch": 1,
+    "active_motion_source": null,
+    "device_connected": true,
+    "running_instances": [],
+    "clock_offset_ms": null,
+    "device_type": "uav"
+  }
+}

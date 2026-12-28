@@ -1,0 +1,16 @@
+{
+  "schema_version": "1.0",
+  "msg_id": "msg-000000000008",
+  "reply_to": "msg-000000000007",
+  "msg_type": "run.start_ack",
+  "timestamp_ms": 1798457400008,
+  "sender": "agt-sim01",
+  "target": "ground",
+  "run_id": "run-20261228-113000-a3f2",
+  "payload": {
+    "run_id": "run-20261228-113000-a3f2",
+    "status": "REJECTED",
+    "context_epoch": 1,
+    "error_code": 1001
+  }
+}
