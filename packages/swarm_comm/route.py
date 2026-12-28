@@ -80,7 +80,8 @@ class Router:
             return
         if msg.msg_type == "peer.ack":
             key = (msg.sender, msg.reply_to)
-            if not stream and self.receipts.get(key) == msg.target:
+            if (not stream and msg.payload.get("msg_id") == msg.reply_to
+                    and self.receipts.get(key) == (msg.target, msg.payload.get("peer_seq"))):
                 self.receipts.pop(key)
                 self.expiry.pop(key).cancel()
                 channel = self.nodes[msg.target].control
@@ -150,6 +151,6 @@ class Router:
                 key = target, msg.msg_id
                 # 从首次转发计时，补发复用原记录，避免重置过期时间。
                 if key not in self.expiry:
-                    self.receipts[key] = source.name
+                    self.receipts[key] = source.name, msg.payload["peer_seq"]
                     self.expiry[key] = asyncio.get_running_loop().call_later(
                         DELIVERY_WINDOW_S, self.expire, key)

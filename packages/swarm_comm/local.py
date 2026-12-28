@@ -1,6 +1,7 @@
 """每个宿主独立监听回环地址。一次性凭据同时绑定宿主、任务和组件。"""
 import asyncio
 import json
+import logging
 import os
 import secrets
 import sys
@@ -12,7 +13,7 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
 from swarm_common import Command, Envelope, Host, Stream, Wire, uid
-from swarm_common.models import SystemEvent
+from swarm_common.models import InstanceProgress, PeerAck, PeerMessage, SystemEvent
 from .delivery import receipt, local_refusal
 
 
@@ -31,6 +32,16 @@ def local_command(msg, epoch, seq):
     if msg.msg_type == "control.stream":
         return Stream(**data, seq=seq)
     return Command(**data, cmd_seq=seq)
+
+
+class CapabilityPublish(Wire):
+    tag: str
+    value: dict
+    updated_at_ms: int | None = None
+
+
+class CapabilityData(CapabilityPublish):
+    updated_at_ms: int
 
 
 class InstanceReady(Wire):
@@ -62,7 +73,8 @@ async def spawn_component(entrypoint, directory, env):
 
 class LocalHost:
     def __init__(self, name, forward, on_lost, trace, *, on_control=None,
-                 on_result=None, on_telemetry=None):
+                 on_result=None, on_telemetry=None, on_progress=None):
+        self.on_progress = on_progress
         self.on_control = on_control
         self.on_result = on_result
         self.on_telemetry = on_telemetry
@@ -85,13 +97,13 @@ class LocalHost:
             yield
 
     def issue(self, run, role, *, peers=None, kind=None, participants=None, inputs=None,
-              enu_origin=None, capabilities=None, device_profiles=None):
+              enu_origin=None, capabilities=None, device_profiles=None, provided_capabilities=()):
         if kind is None:
             kind = "service" if role == "service" else "main_task"
         if kind not in ("service", "main_task"):
             raise ValueError("无效的进程包类型")
         token = secrets.token_urlsafe(32)
-        self.tokens[token] = (self.name, run, role, kind)
+        self.tokens[token] = (self.name, run, role, kind, frozenset(provided_capabilities))
         env = dict(SWARM_LOCAL_ENDPOINT=self.url, SWARM_HOST=self.name, SWARM_RUN_ID=run,
                     SWARM_COMPONENT_ROLE=role, SWARM_LOCAL_TOKEN=token)
         if inputs is None:
@@ -121,7 +133,7 @@ class LocalHost:
             if (not binding or binding[:3] != (hello.get("host"), run, role) or run in self.clients):
                 self.trace("denied", run)
                 return await ws.close(1008)
-            kind = binding[3]
+            kind, allowed = binding[3:]
             del self.tokens[token]
         except (ValueError, TimeoutError, ConnectionClosed, AttributeError, TypeError):
             return await ws.close(1008)
@@ -147,9 +159,23 @@ class LocalHost:
                     self.ready.add(run)
                 elif kind == "service" and msg.msg_type.startswith("control."):
                     await self.control_result(msg, "REJECTED", error_code=6002)
+                elif msg.msg_type == "instance.progress" and self.on_progress:
+                    try:
+                        progress = InstanceProgress.model_validate(msg.payload)
+                    except ValidationError:
+                        logging.warning("1001 INVALID_SCHEMA: instance.progress %s", msg.msg_id)
+                        continue
+                    if progress.host != self.name or msg.target != self.name:
+                        return await ws.close(1008)
+                    self.on_progress(progress)
                 elif msg.msg_type == "run.result" and self.on_result:
+                    if msg.target != self.name:
+                        return await ws.close(1008)
                     await self.on_result(msg)
                 elif msg.msg_type == "telemetry.get" and self.on_telemetry:
+                    if (self.name != "ground" and msg.target != self.name) or (
+                            kind == "service" and (msg.target != self.name or msg.payload.get("all"))):
+                        return await ws.close(1008)
                     await self.on_telemetry(msg)
                 elif (kind == "main_task" and self.on_control and msg.msg_type in
                       ("control.discrete", "control.stream", "control.resume")):
@@ -160,21 +186,40 @@ class LocalHost:
                     finally:
                         self.received.pop(run, None)
                 elif kind == "service" and msg.msg_type == "capability.publish":
-                    tag = msg.payload["tag"]
-                    self.latest[tag] = (run, msg.payload["value"])
-                    self.trace("publish", tag, msg.payload["value"])
+                    try:
+                        data = CapabilityPublish.model_validate(msg.payload)
+                    except ValidationError:
+                        return await ws.close(1008)
+                    tag = data.tag
+                    if msg.target != self.name or tag.startswith("control.") or tag not in allowed:
+                        self.trace("denied", run, tag)
+                        return await ws.close(1008)
+                    updated = data.updated_at_ms if data.updated_at_ms is not None else time.time_ns() // 1_000_000
+                    self.latest[tag] = (run, data.value, updated)
+                    self.trace("publish", tag, data.value)
                     for subscriber, key in list(self.subscriptions):
                         if tag == key:
                             await self.push(subscriber, tag)
                 elif kind == "main_task" and msg.msg_type == "capability.subscribe":
+                    if msg.target != self.name or not isinstance(msg.payload.get("tag"), str):
+                        return await ws.close(1008)
                     tag = msg.payload["tag"]
                     self.subscriptions.add((run, tag))
                     self.trace("subscribe", run, tag, tag in self.latest)
                     await self.push(run, tag)
                 elif kind == "main_task" and msg.msg_type in ("peer.msg", "peer.ack"):
+                    try:
+                        if msg.msg_type == "peer.msg":
+                            PeerMessage.model_validate(msg.payload)
+                        else:
+                            ack = PeerAck.model_validate(msg.payload)
+                            if ack.msg_id != msg.reply_to:
+                                return await ws.close(1008)
+                    except ValidationError:
+                        return await ws.close(1008)
                     refused = self.forward(msg)
-                    if refused and msg.payload.get("delivery")=="RELIABLE":
-                        await ws.send(local_refusal(msg,refused).model_dump_json())
+                    if refused and msg.payload.get("delivery") == "RELIABLE":
+                        await ws.send(local_refusal(msg, refused).model_dump_json())
                 else:
                     return await ws.close(1008)
         except ConnectionClosed:
@@ -183,7 +228,7 @@ class LocalHost:
             self.ready.discard(run)
             self.clients.pop(run, None)
             self.subscriptions = {x for x in self.subscriptions if x[0] != run}
-            lost = [tag for tag, (owner, _) in self.latest.items() if owner == run]
+            lost = [tag for tag, (owner, _, _) in self.latest.items() if owner == run]
             for tag in lost:
                 del self.latest[tag]
             self.trace("unbound", run, lost)
@@ -225,8 +270,11 @@ class LocalHost:
 
     async def push(self, run, tag):
         if tag in self.latest and run in self.clients:
-            owner, value = self.latest[tag]
-            await self.send(run, "capability.data", dict(tag=tag, source=owner, value=value))
+            _, value, updated = self.latest[tag]
+            try:
+                await self.send(run, "capability.data", dict(tag=tag, value=value, updated_at_ms=updated))
+            except ConnectionClosed:
+                self.subscriptions.discard((run, tag))
 
     async def deliver(self, msg):
         ws = self.clients.get(msg.run_id)

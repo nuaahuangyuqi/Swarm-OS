@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "swarm-sdk"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = ["swarm-common", "websockets==15.0.1"]
+dependencies = ["swarm-common", "swarm-comm==1.2.0", "websockets==15.0.1"]
 
 [tool.setuptools]
 packages = ["swarm_sdk"]

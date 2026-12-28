@@ -3,13 +3,14 @@ import asyncio
 import os
 import json
 import sys
+import time
 from collections import Counter
 from contextlib import asynccontextmanager
 
 from swarm_common import Envelope
 from swarm_comm.local import LocalHost
 from swarm_comm.schedule import Schedule
-from .recovery import AgentState
+from .recovery import AgentState, CAPABILITY
 from .run import until
 from .traffic import Trace
 
@@ -33,7 +34,7 @@ class Components:
         self.trace.file.close()
 
     async def start(self, run, role, members=()):
-        env = self.local.issue(run, role)
+        env = self.local.issue(run, role, provided_capabilities=[CAPABILITY] if role == "service" else [])
         env["SWARM_PEERS"] = json.dumps(list(members))
         if self.other_endpoint:
             env["TEST_OTHER_ENDPOINT"] = self.other_endpoint
@@ -85,7 +86,7 @@ class InterfaceAgent(AgentState):
             self.sequences[run] += 1
             seq = self.sequences[run]
         self.agent.control.send("instance.status", dict(run_id=run, host=self.agent.name,
-                    component_role=role, state_seq=seq, status=status), run_id=run)
+                    component_role=role, state_seq=seq, status=status, updated_at_ms=time.time_ns() // 1_000_000), run_id=run)
 
     def lost(self, run, tags):
         cfg = self.schedule.configs.get(run)
@@ -106,7 +107,7 @@ class InterfaceAgent(AgentState):
             assert p["run_id"] == run
             new = run not in self.schedule.configs
             async def launch(run, role):
-                await self.processes.start(run, role, p.get("inputs",{}).get("peers",[]))
+                await self.processes.start(run, role, p.get("peers", []))
             ack = await self.schedule.start(p, launch)
             if new and ack["status"] == "READY" and p.get("component_role"):
                 self.status(run, p["component_role"], "STARTING")

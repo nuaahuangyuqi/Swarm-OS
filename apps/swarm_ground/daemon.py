@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import time
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -9,7 +10,6 @@ from swarm_comm.realtime import RealtimeStateStore
 from swarm_comm.server import GroundServer
 from swarm_comm.transport import noop
 from swarm_common import Envelope
-from swarm_common.models import RunResult
 
 from . import api
 from .link import GroundLink, now_ms
@@ -29,7 +29,8 @@ class GroundDaemon:
         self.link = GroundLink(self.server, self.registry, self.store)
         self.server.recovery = self.link
         self.local = LocalHost("ground", self.forward, noop, noop, on_control=self.control,
-                               on_telemetry=self.telemetry, on_result=self.result)
+                               on_telemetry=self.telemetry, on_result=self.result,
+                               on_progress=lambda data: self.scheduler.record_progress("ground", data))
         # 复用与远端相同的 Channel 队列和 Router 限流规则。
         self.channel = Channel("ground", "ground", self.deliver, noop)
         self.ground_node = SimpleNamespace(name="ground", control=self.channel, stream=self.channel)
@@ -77,25 +78,35 @@ class GroundDaemon:
 
     async def telemetry(self, msg):
         run = self.scheduler.find(msg.run_id)
-        if not run or msg.target not in run.participants:
+        if run and msg.target == "ground" and msg.payload.get("all") is True:
+            now = time.monotonic()
+            payload = {}
+            for name in run.participants:
+                node = self.server.nodes[name]
+                age = int((now - node.last_sample) * 1000) if node.latest and node.last_sample else None
+                online = node.online and not node.control.closed
+                payload[name] = dict(agent_id=name, sample=node.latest, online=online,
+                                     fresh=online and age is not None and node.fresh, telemetry_age_ms=age)
+        elif run and msg.target in run.participants:
+            payload = self.server.nodes[msg.target].latest or {"sample": None}
+        else:
             raise ValueError("遥测目标不属于本任务")
-        sample = self.server.nodes[msg.target].latest
-        if sample:
-            await self.local.send(msg.run_id, "telemetry.push", sample, reply_to=msg.msg_id)
+        await self.local.send(msg.run_id, "telemetry.push", payload, reply_to=msg.msg_id)
 
     async def result(self, msg):
-        run = self.scheduler.find(msg.run_id)
-        result = RunResult.model_validate(msg.payload)
-        if not run or result.reported_by != "ground":
-            raise ValueError("地面结果来源不匹配")
-        run.result = run.node_results.setdefault("ground", result)
-        await self.local.send(msg.run_id, "run.result_ack", {"status": "STORED"}, reply_to=msg.msg_id)
+        # 地面组件与远端上报共用来源、任务有效期及首份结果检查。
+        request = msg.model_copy(update={"payload": dict(host="ground", run_id=msg.run_id, result=msg.payload)})
+        status = self.scheduler.record("ground", request)
+        await self.local.send(msg.run_id, "run.result_ack", {"status": status}, reply_to=msg.msg_id)
 
     async def control(self, msg):
         run = self.scheduler.find(msg.run_id)
         try:
             data = local_command(msg, 1, 1)
         except ValueError:
+            if msg.msg_type == "control.stream":
+                logging.warning("1001 INVALID_SCHEMA: control.stream %s", msg.msg_id)
+                return
             return await self.local.control_result(msg, "REJECTED", error_code=1001)
         try:
             if msg.msg_type == "control.stream":

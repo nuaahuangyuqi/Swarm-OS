@@ -24,7 +24,7 @@ def config(run, role):
                version="1.0", manifest_hash="mock-v1", component_hashes={},
                component_role=role, grant_control=not service)
     if role == "agent":
-        cfg["inputs"] = dict(peers=[GROUND,A,B])
+        cfg["peers"] = [GROUND, A, B]
     if service:
         cfg["capability"] = CAPABILITY
     return cfg

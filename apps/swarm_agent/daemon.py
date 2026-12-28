@@ -34,7 +34,8 @@ class AgentDaemon:
         self.results = PendingResults(config.agent_id)
         self.uplink = Uplink()
         self.local = LocalHost(config.agent_id, self.forward, self.lost, self.trace,
-                               on_telemetry=self.telemetry, on_control=self.control, on_result=self.result)
+                               on_telemetry=self.telemetry, on_control=self.control,
+                               on_result=self.result, on_progress=self.progress)
         self.supervisor = ProcessSupervisor(self.local, self.exited)
         self.sync = None
         self.client = None
@@ -93,7 +94,7 @@ class AgentDaemon:
 
     def event(self, code, severity, run=None, detail=None):
         if self.channel and not self.channel.closed:
-            self.channel.send("event.report", dict(event_id=uid("evt"), code=code, title=code,
+            self.channel.send("event.report", dict(event_id=uid("evt"), code=code, title=str(code),
                               source=self.config.agent_id, severity=severity, run_id=run or self.active, detail=detail,
                               timestamp_ms=time.time_ns() // 1_000_000), run_id=run or self.active)
         if self.sync:
@@ -165,6 +166,10 @@ class AgentDaemon:
             self.client.next_sample()
         await self.local.send(msg.run_id, "telemetry.push", self.latest.model_dump(), reply_to=msg.msg_id)
 
+    def progress(self, progress):
+        if self.channel and not self.channel.closed:
+            self.channel.send("instance.progress", progress.model_dump(), run_id=progress.run_id)
+
     async def result(self, msg):
         result = RunResult.model_validate(msg.payload)
         if result.reported_by != self.config.agent_id:
@@ -194,6 +199,9 @@ class AgentDaemon:
             if msg.target != name:
                 raise ValueError("端侧仅允许本机控制")
         except ValueError:
+            if stream:
+                logging.warning("1001 INVALID_SCHEMA: control.stream %s", msg.msg_id)
+                return
             return await self.local.control_result(msg, "REJECTED", error_code=1001)
         if stream:
             self.stream_seq = cmd.seq

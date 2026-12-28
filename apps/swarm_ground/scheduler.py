@@ -44,6 +44,7 @@ class RunScheduler:
         self.cleanup = set()
         self.stopping = {}
         self.lost_since = {}
+        self.progress = {}
 
     def find(self, key):
         run = self.current_main_run
@@ -196,6 +197,8 @@ class RunScheduler:
             self.active_services.pop(key, None)
             self.ended_services.append(key)
         self.lost_since.pop(key, None)
+        for host in run.instances:
+            self.progress.pop((key, host), None)
         for item in run.instances.values():
             if item.status in ("STARTING", "RUNNING"):
                 item.status = "STOPPING"
@@ -264,6 +267,11 @@ class RunScheduler:
                     and run.component_hashes["agent"] == info["component_hashes"]["agent"]):
                 run.participants.setdefault(name, RunParticipant(agent_id=name, status="ACTIVE")).status = "ACTIVE"
                 run.instances.setdefault(name, slot(name)).status = "RUNNING"
+
+    def record_progress(self, host, progress):
+        run = self.find(progress.run_id)
+        if run and run.status in ("STARTING", "RUNNING") and host in run.instances and progress.host == host:
+            self.progress[run.run_id, host] = progress
 
     def record(self, host, msg):
         run = self.find(msg.run_id)

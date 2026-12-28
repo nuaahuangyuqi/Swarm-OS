@@ -8,7 +8,7 @@ from fastapi import WebSocketDisconnect
 from swarm_common import Command, Emergency, Envelope, uid
 from swarm_comm.recovery import GroundRecovery, live_main
 from swarm_comm.transport import noop
-from swarm_common.models import ControlStatus
+from swarm_common.models import ControlStatus, InstanceProgress
 from swarm_comm.rpc import RpcResult
 
 from .preflight import GroundError
@@ -143,6 +143,10 @@ class GroundLink:
                 await self.scheduler.local.deliver(msg)
         elif msg.msg_type == "instance.status":
             self.scheduler.instance(name, msg)
+        elif msg.msg_type == "instance.progress":
+            progress = InstanceProgress.model_validate(msg.payload)
+            if msg.run_id == progress.run_id:
+                self.scheduler.record_progress(name, progress)
         elif msg.msg_type == "event.report":
             self.store.event(dict(msg.payload, source=name))
         elif msg.msg_type == "run.result":

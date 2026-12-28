@@ -4,16 +4,26 @@ import json
 import os
 import signal
 import threading
-from collections import Counter
+import time
 
 from pydantic import Field
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 from swarm_common import Envelope, Sample, Wire
-from swarm_common.models import RunResult, ControlStatus, SystemEvent
+from swarm_common.models import RunResult, ControlStatus, SystemEvent, InstanceProgress
+from .capability import Capability, CapabilityData
+from .comm import Comm, PeerMessage, RpcResult
 from .control import Control, ControlResult, UAV, WaitResult
 from .ctx import RunContext
+
+
+class TelemetryView(Wire):
+    agent_id: str
+    sample: Sample | None
+    online: bool
+    fresh: bool
+    telemetry_age_ms: int | None = Field(ge=0)
 
 
 class Activated(Wire):
@@ -50,8 +60,8 @@ class SwarmSDK:
         self.previous_signal = None
         self.reader = None
         self.pending = {}
-        self.messages = asyncio.Queue()
-        self.peer_seq = Counter()
+        self.comm = Comm(self)
+        self.capability = Capability(self)
 
     async def __aenter__(self):
         self.ws = await connect(self.endpoint, proxy=None, compression=None)
@@ -134,6 +144,17 @@ class SwarmSDK:
                         raise ValueError("放行通知绑定不匹配")
                     self.activated.set()
                     continue
+                if msg.msg_type == "peer.msg":
+                    await self.comm.accept(msg)
+                    continue
+                if msg.msg_type == "peer.ack":
+                    self.comm.sender.resolve(msg)
+                    continue
+                if msg.msg_type == "capability.data":
+                    if msg.sender != self.host:
+                        raise ValueError("观测来源不匹配")
+                    self.capability.update(CapabilityData.model_validate(msg.payload))
+                    continue
                 if msg.msg_type == "control.status":
                     self.control.update(msg.sender, ControlStatus.model_validate(msg.payload))
                     continue
@@ -143,6 +164,8 @@ class SwarmSDK:
                         raise ValueError("事件绑定不匹配")
                     if event.code == "PARTICIPANT_STATE_CHANGED":
                         self.control.participant(event.detail["agent_id"], event.detail["status"])
+                    elif event.code == "CAPABILITY_LOST":
+                        self.capability.lost(event.detail["tags"])
                     if self.events.full():
                         self.events.get_nowait()
                     self.events.put_nowait(event)
@@ -151,8 +174,8 @@ class SwarmSDK:
                 if pending and msg.msg_type == pending[0] and msg.sender == self.host:
                     if not pending[1].done():
                         pending[1].set_result(msg.payload)
-                elif msg.msg_type != "control.ack":
-                    self.messages.put_nowait(msg)
+                elif msg.msg_type not in ("control.ack", "telemetry.push", "run.result_ack"):
+                    raise ValueError(f"未知 IPC 消息 {msg.msg_type}")
         except ConnectionClosed:
             pass
         finally:
@@ -160,7 +183,7 @@ class SwarmSDK:
             self.stop_event.set()
 
     async def receive(self) -> Envelope:
-        msg = await self._wait(self.messages.get())
+        msg = await self.comm.receive_envelope()
         if msg is None:
             raise asyncio.CancelledError
         return msg
@@ -189,8 +212,22 @@ class SwarmSDK:
         finally:
             self.pending.pop(msg.msg_id, None)
 
-    async def get_telemetry(self, *, target=None) -> Sample:
-        return Sample.model_validate(await self._send("telemetry.get", {}, "telemetry.push", target=target))
+    async def get_telemetry(self, *, target=None) -> Sample | None:
+        body = await self._send("telemetry.get", {}, "telemetry.push", target=target)
+        if body == {"sample": None}:
+            return None
+        return Sample.model_validate(body)
+
+    async def get_telemetry_all(self) -> dict[str, TelemetryView]:
+        if self.host != "ground":
+            raise ValueError("全队遥测仅支持地面组件")
+        body = await self._send("telemetry.get", {"all": True}, "telemetry.push")
+        return {name: TelemetryView.model_validate(view) for name, view in body.items()}
+
+    async def report_progress(self, stage, progress=None, message=""):
+        data = InstanceProgress(run_id=self.run_id, host=self.host, stage=stage, progress=progress,
+                                message=message, updated_at_ms=time.time_ns() // 1_000_000)
+        await self._send("instance.progress", data.model_dump())
 
     def uav(self, target=None):
         return UAV(self.control, target)
@@ -205,21 +242,18 @@ class SwarmSDK:
         await self.control.stream(mode, frame, payload, target=target)
 
     async def publish_capability(self, tag, value):
-        await self._send("capability.publish", dict(tag=tag, value=value))
+        await self.capability.publish(tag, value)
 
     async def subscribe_capability(self, tag):
-        await self._send("capability.subscribe", dict(tag=tag))
+        await self.capability.subscribe(tag)
 
     async def send_peer(self, target, data, *, delivery="BEST_EFFORT"):
-        body = dict(data=data, delivery=delivery)
-        if delivery == "RELIABLE":
-            if target == "broadcast":
-                raise ValueError("可靠消息须逐个指定目标")
-            self.peer_seq[target] += 1
-            body["peer_seq"] = self.peer_seq[target]
-        return await self._send("peer.msg", body, target=target)
+        # 旧接口只返回消息 ID，与 comm.send 共用序号空间。
+        packet = self.comm.sender.packet(target, delivery, data)
+        return await self.comm.send_packet(packet)
 
-    async def report_result(self, summary, *, business_success=True, metrics=None, overlays=None):
+    async def report_result(self, summary, *, business_success=None, metrics=None, overlays=None):
         result = RunResult(reported_by=self.host, summary=summary, business_success=business_success,
                            metrics=metrics or {}, overlays=overlays or [])
-        await self._send("run.result", result.model_dump(), "run.result_ack")
+        ack = await self._send("run.result", result.model_dump(), "run.result_ack")
+        return ack["status"]

@@ -7,7 +7,7 @@ from collections import Counter, defaultdict
 from websockets.exceptions import ConnectionClosed
 
 from swarm_common import Envelope
-from swarm_common.models import PeerAck
+from swarm_common.models import PeerAck, PeerMessage
 from .rpc import RpcResult
 
 ACK_TIMEOUT_S = 1.5
@@ -16,10 +16,29 @@ MAX_ATTEMPTS = 2
 DELIVERY_WINDOW_S = ACK_TIMEOUT_S * MAX_ATTEMPTS + 0.1
 
 
+class TopicQueue(asyncio.Queue):
+    """在同一有界队列中按主题取首条，其他消息的相对顺序保持不变。"""
+    def __init__(self, capacity):
+        super().__init__(maxsize=capacity)
+        self.changed = asyncio.Event()
+
+    def put_nowait(self, item):
+        super().put_nowait(item)
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    def take(self, topic):
+        for msg in self._queue:
+            if topic is None or msg.payload["topic"] == topic:
+                self._queue.remove(msg)
+                self.task_done()
+                return msg
+
+
 class Inbox:
     """只登记成功入队的消息。每个序号空间保留最近 W 个位置，允许补齐空洞。"""
     def __init__(self, capacity=100, window=256):
-        self.queue = asyncio.Queue(maxsize=capacity)
+        self.queue = TopicQueue(capacity)
         self.window = window
         self.high = Counter()
         self.seen = defaultdict(dict)
@@ -81,9 +100,8 @@ def receipt(msg, status):
 
 
 def local_refusal(msg, status):
-    return Envelope(sender="ground",target=msg.sender,run_id=msg.run_id,msg_type="peer.ack",
-                    reply_to=msg.msg_id,payload={"accepted":False,"reason":status,
-                    **({"error_code":1001} if status=="oversize" else {})})
+    return Envelope(sender="ground", target=msg.sender, run_id=msg.run_id, msg_type="peer.ack",
+                    reply_to=msg.msg_id, payload=peer_ack(msg, status))
 
 
 class PeerSender:
@@ -95,31 +113,39 @@ class PeerSender:
         self.pending = {}
         self.on_packet = None
 
-    def packet(self, target, delivery, data):
-        payload = dict(topic="mock", delivery=delivery, data=data)
+    def packet(self, target, delivery, data, topic="default"):
+        payload = dict(topic=topic, delivery=delivery, data=data)
         if delivery == "RELIABLE":
             if target == "broadcast":
                 raise ValueError("可靠广播必须按宿主拆分")
-            self.seq[target] += 1
-            payload["peer_seq"] = self.seq[target]
+            payload["peer_seq"] = self.seq[target] + 1
+        PeerMessage.model_validate(payload)
         msg = Envelope(sender=self.host, target=target, run_id=self.run, msg_type="peer.msg",
                         payload=payload)
+        if delivery == "RELIABLE":
+            self.seq[target] += 1
         if self.on_packet:
             self.on_packet(msg)
         return msg
 
     def resolve(self, ack):
-        future = self.pending.get(ack.reply_to)
-        if (future and not future.done() and ack.msg_type == "peer.ack" and
+        pending = self.pending.get(ack.reply_to)
+        if not pending:
+            return
+        seq, future = pending
+        if (not future.done() and ack.msg_type == "peer.ack" and
                 ack.run_id == self.run and ack.target == self.host and ack.sender == "ground"):
-            future.set_result(ack.payload)
+            body = PeerAck.model_validate(ack.payload)
+            if body.msg_id == ack.reply_to and body.peer_seq == seq:
+                future.set_result(body)
 
     async def reliable(self, ws, msg, current, *, retry_once=True):
         if (msg.msg_type != "peer.msg" or msg.payload.get("delivery") != "RELIABLE"
                 or msg.run_id != self.run or msg.sender != self.host):
             raise ValueError("只能补发本任务的可靠协同消息")
         raw = msg.model_dump_json()
-        future = self.pending[msg.msg_id] = asyncio.get_running_loop().create_future()
+        future = asyncio.get_running_loop().create_future()
+        self.pending[msg.msg_id] = msg.payload["peer_seq"], future
         sends = 0
         try:
             for _ in range(MAX_ATTEMPTS if retry_once else 1):
@@ -129,19 +155,14 @@ class PeerSender:
                     await ws.send(raw)
                     sends += 1
                     ack = await asyncio.wait_for(asyncio.shield(future), ACK_TIMEOUT_S)
-                    if "status" in ack:
-                        if ack["msg_id"] != msg.msg_id or ack["peer_seq"] != msg.payload["peer_seq"]:
-                            break
-                        accepted = ack["status"] == "ACCEPTED"
-                        reason = ack.get("reason") or ("queued" if accepted else "REJECTED")
-                    else:
-                        # 本机 IPC 的发送前拒绝仍携带具体限流原因。
-                        accepted, reason = ack["accepted"], ack["reason"]
+                    accepted = ack.status == "ACCEPTED"
+                    reason = ack.reason or ("queued" if accepted else "REJECTED")
                     if not accepted and sends > 1:
                         # 第二次被拒绝不能证明第一次没有入队。
                         break
                     outcome = "ACCEPTED" if accepted else "REJECTED"
-                    return RpcResult(outcome, error_code=ack.get("error_code"), message=reason), reason, sends
+                    code = 1001 if reason == "conflict" else None
+                    return RpcResult(outcome, error_code=code, message=reason), reason, sends
                 except TimeoutError:
                     continue
                 except (OSError, ConnectionClosed):
@@ -151,11 +172,11 @@ class PeerSender:
         finally:
             self.pending.pop(msg.msg_id)
 
-    async def broadcast(self, ws, data, live, current):
+    async def broadcast(self, ws, data, live, current, topic="default"):
         async def single(target):
             if target not in live:
                 return target, RpcResult("REJECTED", message="offline")
-            packet = self.packet(target, "RELIABLE", data)
+            packet = self.packet(target, "RELIABLE", data, topic)
             result, _, _ = await self.reliable(ws, packet, current)
             return target, result
         return dict(await asyncio.gather(*(single(target) for target in sorted(self.members))))

@@ -195,12 +195,12 @@ class MotionArbitrator:
         result = await invoke(plugin.start, cmd, motion_token, self)
         return self.is_valid(motion_token) and bool(result)
 
-    def send_stream(self, mode, frame, payload, motion_token):
+    def send_stream(self, mode, frame, payload, motion_token, *, z_mode="REL_HOME"):
         if not self.is_valid(motion_token):
             return False
-        stream = Stream(mode=mode, frame=frame, payload=payload, run_id=self.schedule.active,
+        stream = Stream(mode=mode, frame=frame, z_mode=z_mode, payload=payload, run_id=self.schedule.active,
                         seq=1, context_epoch=self.epoch, timestamp_ms=time.time_ns() // 1_000_000)
-        return self._route(stream, motion_token)
+        return self._supported(stream) and self._route(stream, motion_token)
 
     async def discrete(self, cmd: Command, *, local=False):
         if cmd.capability == "control.basic" and cmd.action == "resume":
@@ -294,11 +294,27 @@ class MotionArbitrator:
         if token == self.motion_token and self.current:
             self._interrupt()
 
+    @staticmethod
+    def _stream_tag(frame):
+        if frame.mode == "l0_raw":
+            return "control.l0_attitude" if "q_wxyz" in frame.payload else "control.l0_rate_thrust"
+        return "control.l1_" + frame.mode
+
+    def _supported(self, frame):
+        # 在抢占前拒绝不支持的帧，避免无效输入打断当前动作。
+        if frame.mode == "position":
+            if frame.frame != "ENU":
+                return False
+            if frame.z_mode == "SWARM_ENU" and self.get_telemetry().z_up_m is None:
+                self.notify(1003, "WARN", frame.run_id, {"reason": "COORDINATE_FRAME_UNSUPPORTED"})
+                return False
+        if frame.mode == "l0_raw":
+            tag = self._stream_tag(frame)
+            return tag in self.adapter.hardware_capabilities or self.store.provider(tag) is not None
+        return True
+
     def _route(self, frame, token):
-        if frame.mode == "position" and frame.frame != "ENU":
-            return False
-        tag = {"velocity": "control.l1_velocity", "position": "control.l1_position",
-               "l0_raw": "control.l0_attitude" if "q_wxyz" in frame.payload else "control.l0_rate_thrust"}[frame.mode]
+        tag = self._stream_tag(frame)
         plugin = self.store.provider(tag)
         # 同一个 L1 插件经 ctx 下发同模式输出时直达底层，避免递归。
         if plugin and plugin is not self.stream_plugin:
@@ -309,10 +325,12 @@ class MotionArbitrator:
                 return plugin.on_stream(frame, token, self)
             finally:
                 self.stream_plugin = previous
+        if frame.mode == "l0_raw" and tag not in self.adapter.hardware_capabilities:
+            return False
         return self.adapter.send_stream(frame)
 
     def stream(self, frame: Stream):
-        if self.check(frame.run_id, frame.context_epoch) or (frame.mode == "position" and frame.frame != "ENU"):
+        if self.check(frame.run_id, frame.context_epoch) or not self._supported(frame):
             return False
         source = f"stream:{frame.mode}"
         if self.source != source:

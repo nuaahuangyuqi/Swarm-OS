@@ -13,4 +13,4 @@ async def main():
                 if ack.status != "ACCEPTED":
                     await sdk.report_result(f"{agent} 拒绝 {action}", business_success=False)
                     return
-        await sdk.report_result("全部设备已受理起飞", metrics=metrics)
+        await sdk.report_result("全部设备已受理起飞", business_success=True, metrics=metrics)

@@ -108,9 +108,10 @@ async def trial(g, ws, directory, delivery, size, rate, seconds, target=A):
                 for _ in range(rate * seconds):
                     ack = Envelope.model_validate_json(await ws.recv())
                     assert ack.msg_type == "peer.ack" and ack.reply_to not in seen
-                    if ack.payload["reason"] == "oversize":
-                        assert ack.payload["error_code"] == 1001
-                    seen[ack.reply_to] = ack.payload["accepted"]
+                    assert ack.payload["msg_id"] == ack.reply_to and ack.payload["peer_seq"] >= 1
+                    if ack.payload["status"] == "REJECTED":
+                        assert ack.payload["reason"] in ("conflict", "full", "offline")
+                    seen[ack.reply_to] = ack.payload["status"] == "ACCEPTED"
         return seen
 
     ids, (priority, heartbeats), returned = await asyncio.gather(

@@ -25,7 +25,7 @@ def test_peer_sequences_and_inputs(monkeypatch):
                 await sdk.send_peer("ground", {})
                 assert "peer_seq" not in (await messages.get()).payload
                 msg = Envelope(sender="ground", target="agt-01", run_id="r1", msg_type="peer.msg",
-                               payload={"origin": "agt-02", "data": {"x": 1}})
+                               payload={"origin": "agt-02", "topic": "default", "data": {"x": 1}})
                 await local.deliver(msg)
                 assert await sdk.receive() == msg
 
@@ -225,7 +225,7 @@ def test_capability_lost_isolates_closed_client(monkeypatch):
             for key, value in local.issue("main", "agent").items():
                 monkeypatch.setenv(key, value)
             async with SwarmSDK(False) as sdk:
-                for key, value in local.issue("service", "agent", kind="service").items():
+                for key, value in local.issue("service", "agent", kind="service", provided_capabilities=["vision.target"]).items():
                     monkeypatch.setenv(key, value)
                 async with SwarmSDK(False) as service:
                     await service.publish_capability("vision.target", {})

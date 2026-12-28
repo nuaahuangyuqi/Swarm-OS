@@ -11,7 +11,8 @@ from .base import ExecResult
 class SimAdapter:
     hardware_capabilities = ["telemetry.pose", "control.basic", "control.l1_velocity", "control.l1_position"]
 
-    def __init__(self, offset=None, *, device_profile=None, motion_delay=0.0):
+    def __init__(self, offset=None, *, device_profile=None, motion_delay=0.0, common_height=True):
+        self.common_height = common_height
         self.device_profile = device_profile
         self.motion_delay = motion_delay
         self.pending_height = None
@@ -74,17 +75,18 @@ class SimAdapter:
         offset = self.offset
         vx, vy, vz = self.velocity
         pose = dict(x_e_m=self.x + offset.dx_m, y_n_m=self.y + offset.dy_m,
-                    z_rel_m=self.z, z_up_m=self.z + offset.dz_m, yaw_rad=offset.dyaw_rad)
+                    z_rel_m=self.z, z_up_m=self.z + offset.dz_m if self.common_height else None,
+                    yaw_rad=offset.dyaw_rad)
         return Sample(session_id=session, sample_seq=seq, rel_alt_m=self.z, z_up_m=pose["z_up_m"],
                       enu_pose=pose, enu_vel=dict(vx_e_mps=vx, vy_n_mps=vy, vz_u_mps=vz),
                       armed=self.armed, in_air=self.in_air, flight_mode=self.flight_mode,
                       rc_override=self.rc_override, battery_percent=self.battery_percent,
                       updated_at_ms=time.time_ns() // 1_000_000)
 
-    def _position(self, p):
+    def _position(self, p, z_mode):
         x = float(p["x_e_m"]) - self.offset.dx_m
         y = float(p["y_n_m"]) - self.offset.dy_m
-        z = float(p["z_up_m"]) - self.offset.dz_m
+        z = float(p["z_rel_m"]) if z_mode == "REL_HOME" else float(p["z_up_m"]) - self.offset.dz_m
         if z < 0 or not all(map(math.isfinite, (x, y, z))):
             raise ValueError("无效 ENU 位置")
         self.x, self.y, self.z = x, y, z
@@ -143,14 +145,18 @@ class SimAdapter:
     def send_stream(self, frame: Stream):
         if not self.armed or not self.device_connected or self.rc_override or self.takeover_seen:
             return False
+        if frame.mode == "l0_raw":
+            return False
         self._step()
         p = frame.payload
         if frame.mode == "position":
-            if frame.frame != "ENU":
+            if frame.frame != "ENU" or (frame.z_mode == "SWARM_ENU" and not self.common_height):
                 return False
-            self._position(p)
+            try:
+                self._position(p, frame.z_mode)
+            except (KeyError, TypeError, ValueError):
+                return False
         else:
-            # 仿真 l0_raw 采用与速度流相同的三轴输入。
             if "vx_mps" in p:
                 keys = ("vx_f_mps", "vy_l_mps", "vz_u_mps") if frame.frame == "BODY_FLU" else ("vx_e_mps", "vy_n_mps", "vz_u_mps")
                 p = dict(zip(keys, (p["vx_mps"], p["vy_mps"], p["vz_mps"])))

@@ -191,7 +191,7 @@ async def e17(directory):
                 results[name] = {"status":status, "sends":attempts, "queued":len(queued),
                                  "deliveries":len(arrived), "ms":elapsed}
             expected = {"message-first":("TIMEOUT_UNKNOWN",1,0,0), "ack-first":("TIMEOUT_UNKNOWN",1,1,1),
-                        "message-retry":("queued",2,1,1), "ack-retry":("duplicate",2,1,2),
+                        "message-retry":("queued",2,1,1), "ack-retry":("queued",2,1,2),
                         "late-ack":("queued",2,1,1),
                         "twice":("queued",1,1,2), "fill":("queued",1,1,1),
                         "full":("full",1,0,1), "exit":("offline",1,0,0)}
@@ -201,6 +201,8 @@ async def e17(directory):
             assert order[-1]=="message-gap" and len(order)==3
             actual = {k:(r["status"],r["sends"],r["queued"],r["deliveries"]) for k,r in results.items()}
             assert expected == actual, actual
+            # 重复包线上仍只确认 ACCEPTED，去重事实由实际接收端日志核验。
+            assert [r[3] for r in inbound if r[1] == "ack-retry"] == ["queued", "duplicate"]
             report = dict(cases=results, window=window_cases(), order=order, processes=[src.pid,dst.pid], pending=len(router.receipts))
         finally:
             if src:

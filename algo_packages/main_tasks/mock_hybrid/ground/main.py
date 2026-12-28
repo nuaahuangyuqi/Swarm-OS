@@ -13,4 +13,4 @@ async def main():
                 msg = await sdk.receive()
                 if msg.msg_type == "peer.msg":
                     replies[msg.payload["origin"]] = msg.payload["data"]["seq"]
-        await sdk.report_result("协同采样完成", metrics=replies)
+        await sdk.report_result("协同采样完成", business_success=True, metrics=replies)

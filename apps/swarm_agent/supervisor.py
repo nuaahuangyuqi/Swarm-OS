@@ -14,7 +14,9 @@ class ProcessSupervisor:
         self.stopping = set()
 
     async def launch(self, run, package, context):
-        env = self.local.issue(run, "agent", kind=package.manifest.kind, **context)
+        manifest = package.manifest
+        allowed = manifest.components.agent.provided_capabilities if manifest.kind == "service" else ()
+        env = self.local.issue(run, "agent", kind=manifest.kind, provided_capabilities=allowed, **context)
         try:
             proc = await spawn_component(package.manifest.components.agent.entrypoint, package.directory, env)
             self.children[run] = proc

@@ -54,6 +54,8 @@ class Control:
         return await self._request("control.resume", target, run_id=self.sdk.run_id)
 
     async def stream(self, mode, frame, payload, *, z_mode="REL_HOME", target=None):
+        if z_mode not in ("REL_HOME", "SWARM_ENU"):
+            raise ValueError("未知高度基准")
         if mode == "position" and frame != "ENU":
             raise ValueError("位置流只支持 ENU")
         await self.sdk._send("control.stream", dict(mode=mode, frame=frame, payload=payload,

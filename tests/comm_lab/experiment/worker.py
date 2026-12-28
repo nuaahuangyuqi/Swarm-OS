@@ -84,14 +84,16 @@ async def work():
                 pending = sender.pending.get(msg.reply_to)
                 if pending:
                     meta = labels.pop(msg.reply_to)
-                    log("ack",meta[0],msg.reply_to,meta[1],p["reason"])
+                    log("ack",meta[0],msg.reply_to,meta[1],p.get("reason", p["status"]))
                 sender.resolve(msg)
             elif msg.msg_type in ("test.publish", "test.subscribe"):
+                if msg.msg_type == "test.publish":
+                    p["value"] = {"reading": p["value"]}
                 kind = msg.msg_type.replace("test.", "capability.")
                 await ws.send(Envelope(sender=host, target=host, run_id=run, msg_type=kind,
                                        payload=p).model_dump_json())
             elif msg.msg_type == "capability.data":
-                log("data", run, p["tag"], p["value"])
+                log("data", run, p["tag"], p["value"]["reading"])
             elif msg.msg_type == "event.push":
                 log("event", run, p["code"])
             elif msg.msg_type == "test.exit":
