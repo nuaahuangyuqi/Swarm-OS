@@ -1,14 +1,44 @@
 """每个宿主独立监听回环地址。一次性凭据同时绑定宿主、任务和组件。"""
 import asyncio
 import json
+import os
 import secrets
+import sys
 from contextlib import asynccontextmanager
 
+from pydantic import ValidationError
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
-from swarm_common import Envelope
+from swarm_common import Envelope, Host, Wire
 from .delivery import receipt, local_refusal
+
+
+class InstanceReady(Wire):
+    run_id: str
+    host: Host
+    message: str = ""
+
+
+_BOOT = """
+import asyncio, importlib, sys
+module, name = sys.argv[1].split(":")
+asyncio.run(getattr(importlib.import_module(module), name)())
+"""
+
+
+async def spawn_component(entrypoint, directory, env):
+    # 取消可能落在系统已创建进程、调用方尚未拿到句柄的窗口。
+    spawning = asyncio.create_task(asyncio.create_subprocess_exec(
+        sys.executable, "-c", _BOOT, entrypoint, cwd=directory, env={**os.environ, **env}))
+    try:
+        return await asyncio.shield(spawning)
+    except asyncio.CancelledError:
+        proc = await spawning
+        if proc.returncode is None:
+            proc.kill()
+        await proc.wait()
+        raise
 
 
 class LocalHost:
@@ -23,6 +53,7 @@ class LocalHost:
         self.trace = trace
         self.tokens = {}
         self.clients = {}
+        self.ready = set()
         self.latest = {}
         self.subscriptions = set()
 
@@ -32,7 +63,8 @@ class LocalHost:
             self.url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
             yield
 
-    def issue(self, run, role, *, peers=None, kind=None):
+    def issue(self, run, role, *, peers=None, kind=None, participants=None, inputs=None,
+              enu_origin=None, capabilities=None, device_profiles=None):
         if kind is None:
             kind = "service" if role == "service" else "main_task"
         if kind not in ("service", "main_task"):
@@ -41,9 +73,23 @@ class LocalHost:
         self.tokens[token] = (self.name, run, role, kind)
         env = dict(SWARM_LOCAL_ENDPOINT=self.url, SWARM_HOST=self.name, SWARM_RUN_ID=run,
                     SWARM_COMPONENT_ROLE=role, SWARM_LOCAL_TOKEN=token)
-        if peers is not None:
-            env["SWARM_PEERS"] = json.dumps(list(peers))
+        if inputs is None:
+            inputs = dict(spatial=dict(type="none", frame="LOCAL_ENU", points=[]))
+        env.update(SWARM_PACKAGE_KIND=kind, SWARM_PEERS=json.dumps(list(peers or [])),
+                   SWARM_PARTICIPANTS=json.dumps(list(participants or [])),
+                   SWARM_RUN_INPUTS=json.dumps(inputs), SWARM_ENU_ORIGIN=json.dumps(enu_origin),
+                   SWARM_CAPABILITIES=json.dumps(capabilities or {}),
+                   SWARM_DEVICE_PROFILES=json.dumps(device_profiles or {}))
         return env
+
+    async def wait_ready(self, run, proc, timeout):
+        async with asyncio.timeout(timeout):
+            while run not in self.ready:
+                if proc.returncode is not None:
+                    raise RuntimeError(f"{run} 子进程就绪前退出 {proc.returncode}")
+                await asyncio.sleep(0.01)
+            if proc.returncode is not None or run not in self.clients:
+                raise RuntimeError(f"{run} 子进程已失效")
 
     async def handle(self, ws):
         try:
@@ -69,7 +115,15 @@ class LocalHost:
                     return await ws.close(1008)
                 if msg.payload.get("run_id", run) != run:
                     return await ws.close(1008)
-                if kind == "service" and msg.msg_type.startswith("control."):
+                if msg.msg_type == "instance.ready":
+                    try:
+                        ready = InstanceReady.model_validate(msg.payload)
+                    except ValidationError:
+                        return await ws.close(1008)
+                    if ready.host != self.name or msg.target != self.name:
+                        return await ws.close(1008)
+                    self.ready.add(run)
+                elif kind == "service" and msg.msg_type.startswith("control."):
                     await self.send(run, "control.ack", dict(cmd_id=msg.payload.get("cmd_id", msg.msg_id),
                                     status="REJECTED", error_code=6002), reply_to=msg.msg_id)
                 elif msg.msg_type == "run.result" and self.on_result:
@@ -100,6 +154,7 @@ class LocalHost:
         except ConnectionClosed:
             pass
         finally:
+            self.ready.discard(run)
             self.clients.pop(run, None)
             self.subscriptions = {x for x in self.subscriptions if x[0] != run}
             lost = [tag for tag, (owner, _) in self.latest.items() if owner == run]

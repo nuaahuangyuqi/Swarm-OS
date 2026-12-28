@@ -1,38 +1,29 @@
 """每个地面组件单独绑定 IPC，进程退出后才释放对应记录。"""
 import asyncio
-import json
-import os
-import sys
 
-_BOOT = """
-import asyncio, importlib, sys
-module, name = sys.argv[1].split(":")
-asyncio.run(getattr(importlib.import_module(module), name)())
-"""
+from swarm_comm.local import spawn_component
 
 
 class GroundProcessSupervisor:
     def __init__(self, local, on_exit):
         self.local = local
         self.on_exit = on_exit
+        self.ready_timeout = 5
         self.children = {}
         self.monitors = {}
 
-    async def launch(self, run, package):
+    async def launch(self, run, package, context):
         key = run.run_id
-        env = self.local.issue(key, "ground", peers=list(run.participants), kind=run.kind)
-        env["SWARM_RUN_INPUTS"] = run.inputs.model_dump_json()
+        env = self.local.issue(key, "ground", kind=run.kind,
+                               peers=[h for h in run.instances if h != "ground"], **context)
         try:
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable, "-c", _BOOT, package.manifest.components.ground.entrypoint,
-                cwd=package.directory, env={**os.environ, **env})
+            proc = await spawn_component(package.manifest.components.ground.entrypoint, package.directory, env)
             self.children[key] = proc
             self.monitors[key] = asyncio.create_task(self.monitor(run, proc))
-            async with asyncio.timeout(5):
-                while key not in self.local.clients:
-                    if proc.returncode is not None:
-                        raise RuntimeError("地面组件绑定 IPC 前退出")
-                    await asyncio.sleep(0.01)
+            await self.local.wait_ready(key, proc, self.ready_timeout)
+        except BaseException:
+            await self.stop(key)
+            raise
         finally:
             self.local.tokens.pop(env["SWARM_LOCAL_TOKEN"], None)
 
@@ -51,10 +42,12 @@ class GroundProcessSupervisor:
             proc.terminate()
         try:
             await asyncio.wait_for(asyncio.shield(monitor), 2)
-        except TimeoutError:
+        except (TimeoutError, asyncio.CancelledError) as exc:
             if proc.returncode is None:
                 proc.kill()
             await asyncio.wait_for(asyncio.shield(monitor), 1)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
 
     async def close(self):
         await asyncio.gather(*(self.stop(key) for key in list(self.children)))

@@ -43,6 +43,8 @@ class AgentDaemon:
         self.queued_starts = set()
         self.latest = None
         self.last_status = {}
+        self.reported = set()
+        self.protection = None
         self.boot = uid("aboot")
 
     @property
@@ -86,10 +88,10 @@ class AgentDaemon:
                 self.schedule.mark_ended(run)
         return await self.motion.emergency(request)
 
-    def event(self, code, severity, run=None):
+    def event(self, code, severity, run=None, detail=None):
         if self.channel and not self.channel.closed:
             self.channel.send("event.report", dict(event_id=uid("evt"), code=code, title=code,
-                              source=self.config.agent_id, severity=severity, run_id=run or self.active,
+                              source=self.config.agent_id, severity=severity, run_id=run or self.active, detail=detail,
                               timestamp_ms=time.time_ns() // 1_000_000), run_id=run or self.active)
         if self.sync:
             self.sync()
@@ -108,6 +110,10 @@ class AgentDaemon:
             self.sequences.pop(run, None)
 
     def lost(self, run, tags):
+        if run == self.active and not self.schedule.running:
+            # 已报 READY 的算法若在放行前失联，不能再确认激活。
+            self.schedule.revoke(run)
+            self.status(run, "FAILED")
         if tags:
             self.event("CAPABILITY_LOST", "ERROR", run)
 
@@ -115,11 +121,30 @@ class AgentDaemon:
         cfg = self.schedule.configs.get(run)
         if not cfg:
             return
+        failed = code != 0 or cfg["kind"] == "service" or run not in self.reported
+        self.reported.discard(run)
+        if failed and run == self.active:
+            if (self.motion.state == "ACTIVE" and self.adapter.in_air and self.adapter.armed
+                    and self.adapter.device_connected and not self.adapter.rc_override
+                    and not self.adapter.takeover_seen):
+                token = self.motion.begin_hold("INSTANCE_EXITED")
+                self.protection = asyncio.create_task(self.protect_exit(run, token))
+                return
+            self.motion.detach("INSTANCE_EXITED")
         self.schedule.remove(run)
-        failed = code != 0 or cfg["kind"] == "service"
         self.status(run, "FAILED" if failed else "SUCCEEDED")
         if self.sync:
             self.sync()
+
+    async def protect_exit(self, run, token):
+        await self.motion.confirm_hold(token)
+        if self.active == run:
+            self.motion.detach("INSTANCE_EXITED")
+        if run in self.schedule.configs:
+            self.schedule.remove(run)
+            self.status(run, "FAILED")
+            if self.sync:
+                self.sync()
 
     def forward(self, msg):
         if not self.channel or self.channel.closed:
@@ -141,6 +166,7 @@ class AgentDaemon:
         result = RunResult.model_validate(msg.payload)
         if result.reported_by != self.config.agent_id:
             raise ValueError("结果来源不匹配")
+        self.reported.add(msg.run_id)
         self.results.add(msg.run_id, result.model_dump())
         if self.channel and not self.channel.closed:
             self.results.flush(self.channel)
@@ -192,13 +218,13 @@ class AgentDaemon:
                 self.adapter.takeover_seen = False
 
         async def launch(run, role):
-            inputs = cfg.get("inputs") or {}
-            peers = cfg.get("peers", inputs.get("peers", []))
+            context = {k: cfg.get(k) for k in ("inputs", "peers", "participants", "enu_origin",
+                                               "capabilities", "device_profiles")}
             self.status(run, "STARTING")
-            await self.supervisor.launch(run, self.store.packages[cfg["package_id"]], inputs, peers)
+            await self.supervisor.launch(run, self.store.packages[cfg["package_id"]], context)
 
         def cancelled():
-            return (role and run not in self.local.clients) or (main and (
+            return (role and run not in self.local.ready) or (main and (
                 not self.adapter.device_connected or self.adapter.rc_override or self.adapter.takeover_seen))
 
         new = run not in self.schedule.configs
@@ -218,6 +244,7 @@ class AgentDaemon:
         return ack
 
     async def stop(self, run):
+        self.reported.discard(run)
         cfg = self.schedule.configs.get(run)
         if cfg and cfg.get("component_role"):
             # 立即撤权，进程退出前保留 STOPPING 槽位供 Ground 对账。
@@ -226,6 +253,7 @@ class AgentDaemon:
             self.status(run, "STOPPING")
             if self.sync:
                 self.sync()
+            started = time.monotonic_ns()
             try:
                 await self.supervisor.stop(run)
             finally:
@@ -233,6 +261,8 @@ class AgentDaemon:
                 if run not in self.supervisor.children:
                     self.schedule.remove(run)
                     self.status(run, "STOPPED")
+                    self.event("PROCESS_REAPED", "INFO", run,
+                               dict(process_exit_ms=(time.monotonic_ns() - started) / 1e6))
         else:
             self.schedule.remove(run)
         return dict(run_id=run, status="STOPPED" if cfg else "NOT_FOUND")
@@ -290,7 +320,7 @@ class AgentDaemon:
             if ch:
                 await self.motion.watchdog(time.monotonic() - ch.last_seen,
                                            stale_stream=self.client.holding_epoch == self.epoch)
-            if self.active and self.schedule.activated and self.active in self.supervisor.children:
+            if self.active and self.schedule.running and self.active in self.supervisor.children:
                 self.status(self.active, "RUNNING")
             current = self.active, self.epoch, self.motion.state, self.adapter.device_connected
             if current != previous and self.sync:
@@ -329,5 +359,7 @@ class AgentDaemon:
                         watcher.cancel()
                 finally:
                     await self.supervisor.close()
+                    if self.protection:
+                        await self.protection
         finally:
             await self.adapter.disconnect()

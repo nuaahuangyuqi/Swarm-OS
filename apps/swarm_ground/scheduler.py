@@ -5,7 +5,7 @@ import time
 from collections import deque
 
 from swarm_common import new_run_id
-from swarm_common.models import InstanceSlot, Run, RunParticipant, RunInputs, RunResult
+from swarm_common.models import DeviceInfo, InstanceSlot, Run, RunParticipant, RunInputs, RunResult
 from swarm_common.states import evaluate_run_status
 from swarm_comm.route import Router
 
@@ -42,6 +42,7 @@ class RunScheduler:
         self.epochs = {}
         self.starting = {}
         self.cleanup = set()
+        self.stopping = {}
         self.lost_since = {}
 
     def find(self, key):
@@ -54,7 +55,8 @@ class RunScheduler:
 
     def check(self, package_id, agent_ids, inputs=None, enu_origin=None):
         pkg = self.registry.packages.get(package_id)
-        if pkg and pkg.manifest.kind == "main_task" and self.link.state.run:
+        if (pkg and pkg.manifest.kind == "main_task" and self.current_main_run
+                and self.current_main_run.status not in TERMINAL):
             raise GroundError(5001, "已有主任务")
         return preflight(self.registry, self.link.views(), package_id, agent_ids, inputs, enu_origin)
 
@@ -76,12 +78,24 @@ class RunScheduler:
             else:
                 self.active_services[run.run_id] = run
             self.event(run)
-            task = asyncio.create_task(self.startup(run, pkg))
+            views = self.link.views()
+            context = dict(
+                participants=list(run.participants), inputs=run.inputs.model_dump(),
+                enu_origin=origin.model_dump() if origin else None,
+                capabilities={n: views[n]["effective_capabilities"] for n in run.participants},
+                device_profiles={n: DeviceInfo(agent_id=n, device_type=views[n]["device_type"],
+                                               source_type=views[n]["source_type"],
+                                               adapter_type=views[n]["adapter_type"]).model_dump()
+                                 for n in run.participants})
+            links = {n: self.link.nodes[n].control for n in run.participants}
+            task = asyncio.create_task(self.startup(run, pkg, context, links))
             self.starting[run.run_id] = task
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
             if not task.cancelled():
+                if run.status == "STARTING":
+                    self.finish(run, "STOPPED")
                 raise
         return run
 
@@ -95,7 +109,7 @@ class RunScheduler:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def startup(self, run, pkg):
+    async def startup(self, run, pkg, context, links):
         key = run.run_id
         main = run.kind == "main_task"
         identity = dict(pkg.identity(), component_hashes=run.component_hashes)
@@ -103,9 +117,8 @@ class RunScheduler:
         async def prepare(name):
             reply = await self.link.rpc(name, "run.start", key, **identity,
                                         component_role="agent" if name in run.instances else None,
-                                        grant_control=main, inputs=run.inputs.model_dump(),
-                                        peers=[h for h in run.instances if h != name],
-                                        enu_origin=run.enu_origin.model_dump() if run.enu_origin else None)
+                                        grant_control=main, **context,
+                                        peers=[h for h in run.instances if h != name])
             if reply["status"] != "READY":
                 raise GroundError(reply.get("error_code", 5003), f"{name} 启动被拒绝")
             if main and run.status == "STARTING":
@@ -120,20 +133,24 @@ class RunScheduler:
             jobs = [prepare(name) for name in run.participants]
             central = run.decision_mode == "centralized"
             if "ground" in run.instances and not central:
-                jobs.append(self.supervisor.launch(run, pkg))
+                jobs.append(self.supervisor.launch(run, pkg, context))
             await self.phase(jobs)
             if central and "ground" in run.instances:
-                await self.supervisor.launch(run, pkg)
+                await self.supervisor.launch(run, pkg, context)
             if main and pkg.manifest.components.agent:
                 await self.phase(activate(name) for name in run.participants)
             if run.status != "STARTING":
                 return
-            if any(i.status in ("FAILED", "LOST") for i in run.instances.values()):
+            if "ground" in run.instances and key not in self.local.ready:
+                raise GroundError(5003, "地面组件已断开")
+            if any(i.status not in ("STARTING", "RUNNING") for i in run.instances.values()):
                 raise GroundError(5003, "启动期间实例失效")
             if main:
                 for name in run.participants:
                     node = self.link.nodes[name]
-                    if not node.online or node.conflict or node.epoch != self.epochs[name]:
+                    if (not node.online or node.control is not links[name] or links[name].closed
+                            or node.conflict or node.epoch != self.epochs[name]
+                            or name in self.link.state.cleaning):
                         raise GroundError(5003, f"{name} 放行前授权已失效")
                 nodes = {name: self.link.nodes[name] for name in run.participants if name in run.instances}
                 if "ground" in run.instances:
@@ -144,8 +161,13 @@ class RunScheduler:
                 if item.status == "STARTING":
                     item.status = "RUNNING"
             self.event(run)
-            if "ground" in run.instances:
-                await self.local.send(key, "run.activated", {})
+            if main:
+                # 从最终复核到全部通知入队无 await，取消和重连无法插入中间。
+                notice = dict(run_id=key, started_at_ms=now_ms())
+                for name, channel in links.items():
+                    channel.send("run.running", dict(notice, context_epoch=self.epochs[name]), run_id=key)
+                if "ground" in run.instances:
+                    await self.local.send(key, "run.activated", notice)
         except Exception as exc:
             if not isinstance(exc, GroundError):
                 logging.exception("启动异常 %s", key)
@@ -156,9 +178,11 @@ class RunScheduler:
             self.starting.pop(key, None)
 
     def finish(self, run, status):
-        if run.status in TERMINAL:
+        if run.status in TERMINAL or (run.status == "STOPPING" and status != "STOPPED"):
             return
         key = run.run_id
+        if key in self.stopping:
+            return self.stopping[key]
         starting = self.starting.pop(key, None)
         if starting and starting != asyncio.current_task():
             starting.cancel()
@@ -166,22 +190,26 @@ class RunScheduler:
             if self.link.server.router:
                 self.link.server.router.close()
             self.link.reconcile(run)
-        else:
+        elif status != "STOPPED":
             self.active_services.pop(key, None)
             self.ended_services.append(key)
         self.lost_since.pop(key, None)
         for item in run.instances.values():
             if item.status in ("STARTING", "RUNNING"):
                 item.status = "STOPPING"
-        run.status = status
-        run.ended_at_ms = now_ms()
+        run.status = "STOPPING" if status == "STOPPED" else status
+        if run.status in TERMINAL:
+            run.ended_at_ms = now_ms()
         self.event(run)
         task = asyncio.create_task(self.reap(run, starting))
+        if run.status == "STOPPING":
+            self.stopping[key] = task
         self.cleanup.add(task)
         task.add_done_callback(self.cleanup.discard)
         return task
 
     async def reap(self, run, starting):
+        started = time.monotonic()
         if starting:
             await asyncio.gather(starting, return_exceptions=True)
         jobs = [self.supervisor.stop(run.run_id)]
@@ -192,19 +220,30 @@ class RunScheduler:
             if isinstance(result, Exception):
                 self.link.store.event(dict(code="CLEANUP_ERROR", run_id=run.run_id, message=str(result)))
         ground = run.instances.get("ground")
-        if ground and ground.status == "STOPPING" and run.run_id not in self.supervisor.children:
-            ground.status = "STOPPED"
+        if ground and run.run_id not in self.supervisor.children:
+            if ground.status == "STOPPING":
+                ground.status = "STOPPED"
+            self.link.store.event(dict(code="PROCESS_REAPED", run_id=run.run_id, source="ground",
+                                       timestamp_ms=now_ms(), process_exit_ms=(time.monotonic() - started) * 1000))
+        if run.status == "STOPPING":
+            # 本地回收完成才释放主任务锁，远端未确认的设备仍由 cleaning 隔离。
+            self.stopping.pop(run.run_id)
+            if run.run_id in self.supervisor.children:
+                raise RuntimeError("地面进程未回收，保留 STOPPING")
+            if run.kind == "service":
+                self.active_services.pop(run.run_id, None)
+                self.ended_services.append(run.run_id)
+            run.status = "STOPPED"
+            run.ended_at_ms = now_ms()
+            self.event(run)
 
     async def stop(self, key):
         run = self.find(key)
         if not run:
             raise GroundError(5002, "任务未运行")
         if run.status not in TERMINAL:
-            run.status = "STOPPING"
-            self.event(run)
             cleanup = self.finish(run, "STOPPED")
-            if run.kind == "service":
-                await asyncio.shield(cleanup)
+            await asyncio.shield(cleanup)
         return run
 
     def recover_services(self, name):
@@ -272,7 +311,7 @@ class RunScheduler:
         if not run or node.name not in run.participants:
             return
         item = run.instances.get(node.name)
-        if run.status in TERMINAL:
+        if run.status in TERMINAL or run.status == "STOPPING":
             if item and item.status == "STOPPING" and node.name not in self.link.state.cleaning:
                 item.status = "STOPPED"
             return
@@ -289,6 +328,9 @@ class RunScheduler:
         while True:
             await asyncio.sleep(0.05)
             for run in [self.current_main_run, *self.active_services.values()]:
+                if run and run.status == "STARTING" and any(
+                        not self.link.nodes[n].online for n in run.participants):
+                    self.finish(run, "FAILED")
                 if not run or run.status != "RUNNING":
                     continue
                 now = time.monotonic()
@@ -297,9 +339,8 @@ class RunScheduler:
                     if node.control:
                         self.link.last_seen[name] = node.control.last_seen
                     participant.silent_duration_ms = int(1000 * max(0, now - self.link.last_seen[name]))
-                    if not node.online:
-                        participant.has_data_gap = run.has_data_gap = True
                     if participant.silent_duration_ms > 5000:
+                        participant.has_data_gap = run.has_data_gap = True
                         participant.status = "LOST"
                         item = run.instances.get(name)
                         if item and item.status in ("STARTING", "RUNNING"):

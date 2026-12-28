@@ -74,6 +74,10 @@ class Ground:
         cfg.update(changes)
         return await self.call("run.start", run, **cfg)
 
+    def release(self, run, epoch):
+        self.node.control.send("run.running", dict(run_id=run, context_epoch=epoch, started_at_ms=1),
+                               run_id=run)
+
     async def emergency(self, epoch, action="hold"):
         self.emergency_seq += 1
         ch = self.node.control
@@ -129,12 +133,14 @@ def test_real_packages_and_three_branches():
             assert a.active is None and a.local.latest["vision.target"][1]["denied"] == 6002
             assert (await g.start("r1", "pkg.mock.patrol"))["status"] == "READY"
             assert a.active == "r1" and a.epoch == 2 and not a.schedule.activated
-            await until(lambda: a.local_seq > 0)
+            assert "r1" in a.local.ready
             assert not a.adapter.armed and len(a.supervisor.children) == 2
             assert (await g.call("run.activate", "r1", context_epoch=2))["status"] == "ACTIVATED"
+            assert (await g.command("r1", 2, "arm")).error_code == 5002
+            g.release("r1", 2)
             await until(lambda: "r1" in g.results and not a.results.items)
             result = g.results["r1"]
-            assert result["business_success"] and result["metrics"]["gated"] and a.adapter.armed
+            assert result["business_success"] and a.adapter.armed
             assert result["metrics"]["service_error"] == 6002 and result["metrics"]["sample_seq"] > 0
             assert (await g.call("run.stop", "s1"))["status"] == "STOPPED"
             assert (await g.call("run.stop", "r0"))["status"] == "NOT_FOUND"
@@ -143,6 +149,8 @@ def test_real_packages_and_three_branches():
             assert (await g.start("r1", "pkg.mock.patrol"))["error_code"] == 5002
             assert (await g.start("r2"))["context_epoch"] == 4
             assert not a.supervisor.children and a.active == "r2"
+            assert (await g.command("r2", 4, "arm")).error_code == 5002
+            g.release("r2", 4)
             assert (await g.command("r2", 4, "takeoff")).outcome == "ACCEPTED"
             assert (await g.call("run.stop", "r2"))["context_epoch"] == 5
 
@@ -223,12 +231,14 @@ def test_disconnect_and_takeover():
         async with lab() as (g, a):
             for run in ("device", "pilot"):
                 epoch = (await g.start(run))["context_epoch"]
+                g.release(run, epoch)
                 assert (await g.command(run, epoch, "arm")).outcome == "ACCEPTED"
                 assert (await g.command(run, epoch, "takeoff")).outcome == "ACCEPTED"
                 if run == "device":
                     a.adapter.set_connected(False)
                     await until(lambda: not g.node.sync.device_connected)
-                    assert g.node.online and not g.node.fresh
+                    assert g.node.online and not g.node.fresh and a.active == run
+                    await until(lambda: a.motion.state == "DETACHED")
                     a.adapter.set_connected(True)
                 else:
                     g.server.available = lambda node: False
@@ -259,6 +269,7 @@ def test_service_crash_and_explicit_resume():
             await g.start("s", "pkg.mock.perception")
             await until(lambda: "vision.target" in a.local.latest)
             await g.start("r")
+            g.release("r", 2)
             a.supervisor.children["s"].kill()
             await until(lambda: "CAPABILITY_LOST" in g.events and "s" not in a.schedule.configs)
             assert "vision.target" not in a.snapshot().effective_capabilities
@@ -282,6 +293,7 @@ def test_stopping_visible_until_process_exit():
             await g.start("s", "pkg.mock.perception")
             await g.start("r", "pkg.mock.patrol")
             await g.call("run.activate", "r", context_epoch=2)
+            g.release("r", 2)
             await until(lambda: "r" in g.results)
             original = a.supervisor.stop
             release = asyncio.Event()
@@ -317,7 +329,8 @@ def test_stale_stream_on_ground_clears_transport_hold():
     async def scenario():
         async with lab() as (g, a):
             await g.start("r")
-            await until(lambda: g.node.sync.active_run_id == "r")
+            g.release("r", 2)
+            await until(lambda: g.node.sync.active_run_id == "r" and a.schedule.running)
             # 缺少有效的心跳回显，通信层会先锁住当前 epoch。
             locked = asyncio.Event()
             a.client.trace = lambda event, *args: locked.set() if event == "hold" else None
@@ -335,6 +348,7 @@ def test_bad_frames_are_isolated(caplog):
     async def scenario():
         async with lab() as (g, agent):
             epoch = (await g.start("r"))["context_epoch"]
+            g.release("r", epoch)
             ch, stream = g.node.control, g.node.stream
             before = ch.pongs, agent.client.control.pongs
             received = asyncio.Queue()

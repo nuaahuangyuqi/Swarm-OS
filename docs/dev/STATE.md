@@ -1,10 +1,10 @@
 # STATE.md · 开发热记忆（唯一进度真相）
 
 - **初始审计基线**：Git `c23257111c4ff2a6d738848ef6860fc4143358ea`
-- **最近已验收批次**：Batch 02 / T02–T04（基于 `5a1b10c` 的未提交工作区，含新增 `tests/unit/test_wire_contracts.py`，归档见 [batch-02-T02-T04.md](archive/batch-02-T02-T04.md)，尚未提交 Git）
-- **最近有记录的完整回归**：基于 `5a1b10c` 的未提交工作区，unit + integration 119 passed / 1 xfailed，M4 smoke 与 faults --trials 1 通过（Batch 02 独立验收实跑）
-- **当前阶段**：阶段 1 · 启动与保护（首个退出目标：任一必需节点未完成放行前，全队零有效运动输出）
-- **当前批次**：待派单（`DRAFT`，下一拟派：`Batch 03` · `T05` + `T06`）
+- **最近已验收批次**：Batch 03 / T05–T06（基于 `a30447c` 的未提交工作区，含新增 `packages/swarm_sdk/ctx.py` 与 `tests/unit/test_process_ready.py`，安全关键独立验收通过，归档见 [batch-03-T05-T06.md](archive/batch-03-T05-T06.md)，尚未提交 Git）
+- **最近有记录的完整回归**：基于 `a30447c` 的未提交工作区，unit + integration 137 passed（0 xfailed，T01 早放行基线已转绿），M4 smoke 通过（Batch 03 独立验收实跑）
+- **当前阶段**：阶段 1 · 启动与保护（首个退出目标“任一必需节点未完成放行前，全队零有效运动输出”已达成，继续收尾停止/保护/急停）
+- **当前批次**：`Batch 04` 进行中（目标：`T07` + `T08` + `T09` + `T10`，阶段 1 全量收尾）
 - **外部真机基线**：`the-ninth-moon/drone_ws` — ROS 1 `master · v2.1-ros1`（优先）/ ROS 2 `ros2-humble · v2.1-ros2`（预留）
 - **排除范围**：`web_ui` 前端实现延期；不引入 `drone_server` UDP v2.1 与 `sim_uav`；不改 `docs/m4_experiments/` 历史报告
 
@@ -19,8 +19,8 @@
 - [x] `T02` P0 身份与遥测（`device_type`、`FlightHealth`、`DeviceInfo`、`run_id`）
 - [x] `T03` P0 消息契约（握手拒绝、非法载荷隔离、清残留、`run.start` 三字段）
 - [x] `T04` P0 清单与按组件预部署（无端侧源码不崩、首节点参考核验）
-- [ ] `T05` P0 子进程就绪与上下文（`instance.ready`、集中式 `peers` 为空）
-- [ ] `T06` P0 全局启动屏障（`run.running` 放行门控）
+- [x] `T05` P0 子进程就绪与上下文（`instance.ready`、集中式 `peers` 为空）
+- [x] `T06` P0 全局启动屏障（`run.running` 放行门控）
 - [ ] `T07` P0 停止与清理（`RECONCILING`、多服务 `installed_packages` 核验）
 - [ ] `T08` P0 Adapter 契约（`ExecResult`、`in_safe_hold`、`release_control`）
 - [ ] `T09` P0 保护与异常退出（`control_state` 唯一权威归仲裁器）
@@ -59,4 +59,4 @@
 - [ ] `T34` P2 双机联合实飞验收（`FLY`）
 
 ## 下一步
-- 建议先将 Batch 02 已验收改动提交 Git，再由 Gemini 派单 **Batch 03：`T05`（子进程就绪与上下文）+ `T06`（全局启动屏障）**。
+- 用户提交 Batch 03 后，Codex 执行 **Batch 04：`T07`（停止与清理）+ `T08`（Adapter 契约）+ `T09`（保护与异常退出）+ `T10`（急停时序）**；完成后由 Gemini 按“安全关键”等级验收并收官阶段 1，进入节点 2（`T11–T15`）。

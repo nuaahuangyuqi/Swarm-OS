@@ -10,7 +10,7 @@ from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 from swarm_common import Hello, Welcome, Envelope, Command, Stream, State, Ack, Emergency, uid
-from swarm_common.models import ActivateRequest
+from swarm_common.models import ActivateRequest, RunRunning
 from .channel import Channel, periodic, serve
 from .rpc import Ledger, reject
 from .traffic import EmergencyGate
@@ -69,8 +69,13 @@ class AgentClient:
             self.state.control_state = "IDLE"
             self.state.context_epoch += 1
 
-    def can_control(self, run_id):
-        return self.schedule is None or (self.schedule.active == run_id and self.schedule.activated)
+    def can_control(self, run_id, received=None):
+        if self.schedule is None:
+            return True
+        # 按本机收帧时间判断，放行前入队的控制不能因异步调度延迟而生效。
+        since = self.schedule.running_since
+        return (self.schedule.active == run_id and since is not None
+                and (received is None or received >= since))
 
     def clear_holding(self, run_id, epoch):
         if not run_id or self.context != (run_id, epoch) or self.holding_epoch != epoch:
@@ -129,7 +134,7 @@ class AgentClient:
                             logging.warning("1001 INVALID_SCHEMA: control.stream %s", msg.msg_id)
                             return
                         run, epoch = self.context
-                        if (not self.can_control(run)
+                        if (not self.can_control(run, msg._arrived)
                                 or msg.run_id != run or frame.run_id != run
                                 or frame.context_epoch != epoch):
                             self.trace("stream.context_reject", msg.msg_id)
@@ -173,9 +178,12 @@ class AgentClient:
 
         def check():
             active, epoch = self.context
+            if (self.schedule and ch is self.control and not ch.closed
+                    and msg.run_id == cmd.run_id == self.schedule.starting):
+                return reject(cmd, 5002)
             if ch is not self.control or ch.closed or not active or msg.run_id != active or cmd.run_id != active:
                 return reject(cmd, 6001)
-            if not self.can_control(active):
+            if not self.can_control(active, received):
                 return reject(cmd, 5002)
             if cmd.context_epoch != epoch:
                 return reject(cmd, 6005, "CONTEXT_EPOCH_MISMATCH")
@@ -232,6 +240,26 @@ class AgentClient:
         await self.connect_loop()
 
     async def handle_other(self, ch, msg):
+        if msg.msg_type == "run.running":
+            body = RunRunning.model_validate(msg.payload)
+            if (not self.schedule or ch is not self.control or ch.closed
+                    or msg.run_id != body.run_id or self.context != (body.run_id, body.context_epoch)):
+                return
+            has_child = self.schedule.configs.get(body.run_id, {}).get("component_role")
+            if has_child and self.local and body.run_id not in self.local.ready:
+                return
+            if not self.schedule.release(body.run_id):
+                return
+            if has_child and self.local:
+                try:
+                    await self.local.send(body.run_id, "run.activated", body.model_dump())
+                except ConnectionClosed:
+                    # 子进程由宿主监控回收，IPC 断开不应造成地空重连。
+                    logging.warning("放行时本机 IPC 已断开 %s", body.run_id)
+                    return
+            if self.sync:
+                self.sync()
+            return
         if self.schedule and msg.msg_type == "run.activate":
             request = ActivateRequest.model_validate(msg.payload)
             active, epoch = self.context
@@ -286,7 +314,8 @@ class AgentClient:
                     def sync():
                         self.state_seq += 1
                         state = self.recovery.snapshot() if self.recovery else self.state
-                        if not self.schedule and state.context_epoch == self.holding_epoch:
+                        if (not self.schedule and state.control_state == "ACTIVE"
+                                and state.context_epoch == self.holding_epoch):
                             state = state.model_copy(update={"control_state":"HOLDING"})
                         ch.send("agent.state_sync", dict(**state.model_dump(), state_seq=self.state_seq))
 
@@ -309,7 +338,7 @@ class AgentClient:
 
                     async with asyncio.TaskGroup() as jobs:
                         async def receive(msg):
-                            if msg.msg_type in ("run.running", "control.stream"):
+                            if msg.msg_type == "control.stream":
                                 logging.warning("忽略当前控制通道未处理的帧 %s", msg.msg_type)
                                 return
                             if msg.msg_type == "control.emergency":
@@ -335,6 +364,13 @@ class AgentClient:
                             await serve(ch, ws.recv, receive, *tasks)
                         except (ConnectionClosed, OSError, TimeoutError):
                             pass
+                        finally:
+                            # 启动授权不能跨控制连接继承，已运行任务仍走原断联保护。
+                            if self.schedule and self.schedule.active and not self.schedule.running:
+                                run = self.schedule.active
+                                self.schedule.revoke(run)
+                                if self.recovery:
+                                    await self.recovery.stop(run)
             except ssl.SSLCertVerificationError:
                 raise
             except (ConnectionClosed, OSError, TimeoutError):

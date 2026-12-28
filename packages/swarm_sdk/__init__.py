@@ -4,21 +4,34 @@ import json
 import os
 from collections import Counter
 
+from pydantic import Field
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
 
-from swarm_common import Ack, Envelope, Sample, uid
+from swarm_common import Ack, Envelope, Sample, Wire, uid
 from swarm_common.models import RunResult
+from .ctx import RunContext
+
+
+class Activated(Wire):
+    run_id: str
+    context_epoch: int | None = Field(default=None, ge=1)
+    started_at_ms: int | None = None
 
 
 class SwarmSDK:
-    def __init__(self):
-        self.endpoint = os.environ["SWARM_LOCAL_ENDPOINT"]
-        self.host = os.environ["SWARM_HOST"]
-        self.run_id = os.environ["SWARM_RUN_ID"]
-        self.role = os.environ["SWARM_COMPONENT_ROLE"]
+    def __init__(self, auto_wait: bool = True):
         self.token = os.environ.pop("SWARM_LOCAL_TOKEN")
-        self.peers = json.loads(os.environ["SWARM_PEERS"])
-        self.inputs = json.loads(os.getenv("SWARM_RUN_INPUTS", "{}"))
+        self.endpoint = os.environ["SWARM_LOCAL_ENDPOINT"]
+        self.ctx = RunContext.from_env()
+        self.host, self.run_id, self.role = self.ctx.host, self.ctx.run_id, self.ctx.role
+        self.peers = list(self.ctx.peers)
+        self.inputs = self.ctx.inputs.model_dump()
+        self.auto_wait = auto_wait
+        self.ready = False
+        self.activated = asyncio.Event()
+        self.stop_event = asyncio.Event()
+        self.reader = None
         self.pending = {}
         self.messages = asyncio.Queue()
         self.peer_seq = Counter()
@@ -29,11 +42,32 @@ class SwarmSDK:
             await self.ws.send(json.dumps(dict(host=self.host, run=self.run_id, role=self.role, token=self.token)))
             if await asyncio.wait_for(self.ws.recv(), 2) != "READY":
                 raise ConnectionError("IPC 握手失败")
+            self.reader = asyncio.create_task(self._read())
+            if self.auto_wait:
+                await self.signal_ready()
+                if self.ctx.kind == "main_task":
+                    await self.wait_activated()
         except BaseException:
             await self.ws.close()
+            if self.reader:
+                await self.reader
             raise
-        self.reader = asyncio.create_task(self._read())
         return self
+
+    @property
+    def is_stopping(self):
+        return self.stop_event.is_set()
+
+    async def signal_ready(self, message=""):
+        if not self.ready:
+            await self._send("instance.ready", dict(run_id=self.run_id, host=self.host, message=message))
+            self.ready = True
+
+    async def wait_activated(self):
+        if self.ctx.kind == "main_task":
+            await self.activated.wait()
+        if self.is_stopping:
+            raise ConnectionError("IPC 已关闭")
 
     async def __aexit__(self, *exc):
         await self.ws.close()
@@ -45,13 +79,24 @@ class SwarmSDK:
                 msg = Envelope.model_validate_json(raw)
                 if msg.run_id != self.run_id or msg.target != self.host:
                     raise ValueError("IPC 消息绑定不匹配")
+                if msg.msg_type == "run.activated":
+                    body = Activated.model_validate(msg.payload)
+                    if (msg.sender != self.host or body.run_id != self.run_id
+                            or (self.role == "agent") != (body.context_epoch is not None)):
+                        raise ValueError("放行通知绑定不匹配")
+                    self.activated.set()
+                    continue
                 pending = self.pending.get(msg.reply_to)
                 if pending and msg.msg_type == pending[0]:
                     if not pending[1].done():
                         pending[1].set_result(msg.payload)
                 else:
                     self.messages.put_nowait(msg)
+        except ConnectionClosed as exc:
+            raise ConnectionError("IPC 已关闭") from exc
         finally:
+            self.stop_event.set()
+            self.activated.set()
             for _, future in self.pending.values():
                 if not future.done():
                     future.set_exception(ConnectionError("IPC 已关闭"))
@@ -60,6 +105,7 @@ class SwarmSDK:
     async def receive(self) -> Envelope:
         msg = await self.messages.get()
         if msg is None:
+            self.messages.put_nowait(None)
             raise ConnectionError("IPC 已关闭")
         return msg
 

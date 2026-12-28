@@ -1,38 +1,25 @@
-"""一个 run 对应一个子进程。绑定本机 IPC 后才向调度器报告就绪。"""
+"""一个 run 对应一个子进程。收到 instance.ready 后才向调度器报告就绪。"""
 import asyncio
-import json
-import os
-import sys
 
-_BOOT = """
-import asyncio, importlib, sys
-module, name = sys.argv[1].split(":")
-asyncio.run(getattr(importlib.import_module(module), name)())
-"""
+from swarm_comm.local import spawn_component
 
 
 class ProcessSupervisor:
     def __init__(self, local, on_exit):
         self.local = local
         self.on_exit = on_exit
+        self.ready_timeout = 5
         self.children = {}
         self.monitors = {}
         self.stopping = set()
 
-    async def launch(self, run, package, inputs, peers):
-        env = self.local.issue(run, "agent", peers=peers, kind=package.manifest.kind)
-        env["SWARM_RUN_INPUTS"] = json.dumps(inputs, ensure_ascii=False)
+    async def launch(self, run, package, context):
+        env = self.local.issue(run, "agent", kind=package.manifest.kind, **context)
         try:
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable, "-c", _BOOT, package.manifest.components.agent.entrypoint,
-                cwd=package.directory, env={**os.environ, **env})
+            proc = await spawn_component(package.manifest.components.agent.entrypoint, package.directory, env)
             self.children[run] = proc
             self.monitors[run] = asyncio.create_task(self._monitor(run, proc))
-            async with asyncio.timeout(5):
-                while run not in self.local.clients:
-                    if proc.returncode is not None:
-                        raise RuntimeError(f"子进程在 IPC 绑定前退出 {proc.returncode}")
-                    await asyncio.sleep(0.01)
+            await self.local.wait_ready(run, proc, self.ready_timeout)
         except BaseException:
             await self.stop(run)
             raise

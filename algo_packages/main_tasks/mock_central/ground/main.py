@@ -3,10 +3,9 @@ from swarm_sdk import SwarmSDK
 
 async def main():
     async with SwarmSDK() as sdk:
-        if (await sdk.receive()).msg_type != "run.activated":
-            return
+        assert not sdk.ctx.peers
         metrics = {}
-        for agent in sdk.peers:
+        for agent in sdk.ctx.participants:
             sample = await sdk.get_telemetry(target=agent)
             metrics[agent] = sample.sample_seq
             for action in ("arm", "takeoff"):

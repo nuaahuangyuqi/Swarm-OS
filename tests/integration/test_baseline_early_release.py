@@ -85,14 +85,11 @@ def timeline():
 def test_legacy_early_release(timeline):
     blocked, released = [e["t_ns"] for e in timeline if e["event"] in ("blocked", "released")]
     assert blocked < released
-    # 两机独立收包，A 也可能在 B 收到激活请求前就解锁。
-    # T06 修复后此断言应翻转。以仿真 Adapter 成功解锁为准，不能只看 IPC 请求。
-    assert any(e["host"] == A and e["effective"] and e["detail"] == "arm"
-               and e["t_ns"] < released and not e["all_active"]
-               and e["run"] == "STARTING" and e["local_a"] == "RUNNING"
-               for e in timeline), timeline
+    assert not [e for e in timeline if e["effective"] and e["t_ns"] < released], timeline
+    armed = {e["host"] for e in timeline if e["effective"] and e["detail"] == "arm"
+             and e["t_ns"] > released and e["run"] == "RUNNING"}
+    assert armed == {A, B}, timeline
 
 
-@pytest.mark.xfail(strict=True, reason="T06 启动屏障未实现")
 def test_no_motion_before_all_ready(timeline):
     assert not [e for e in timeline if e["effective"] and not e["all_active"]], timeline

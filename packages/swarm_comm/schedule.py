@@ -1,6 +1,7 @@
 """一个宿主的调度状态。调用方串行处理请求，进程就绪后才登记授权。"""
 from collections import deque
 from inspect import isawaitable
+from time import monotonic
 
 from swarm_common import State
 
@@ -11,6 +12,7 @@ class Schedule:
         self.active = None
         self.configs = {}
         self.activated = False
+        self.running_since = None
         self.ended_runs = deque(maxlen=128)
         self.generation = 0
         self.starting = None
@@ -28,7 +30,7 @@ class Schedule:
     def instance_status(self, run):
         if run in self.ended_runs:
             return "STOPPING"
-        if run == self.active and not self.activated:
+        if run == self.active and not self.running:
             return "STARTING"
         return "RUNNING"
 
@@ -45,6 +47,7 @@ class Schedule:
         self.mark_ended(run_id)
         self.active = None
         self.activated = False
+        self.running_since = None
         # 同步通知版本号持有者，不能等后台回收进程后再更新。
         if self.on_revoke is not None:
             self.on_revoke(run_id)
@@ -55,6 +58,18 @@ class Schedule:
             return dict(run_id=run_id, status="REJECTED", error_code=5002)
         self.activated = True
         return dict(run_id=run_id, status="ACTIVATED")
+
+    @property
+    def running(self):
+        return self.running_since is not None
+
+    def release(self, run_id):
+        # activate 只确认准备，集中式也必须等到 Ground 的全局放行。
+        if (not run_id or self.active != run_id or not self.activated
+                or self.running or run_id in self.ended_runs):
+            return False
+        self.running_since = monotonic()
+        return True
 
     async def start(self, cfg, launch, *, cancel_check=None, on_abort=None):
         run = cfg["run_id"]

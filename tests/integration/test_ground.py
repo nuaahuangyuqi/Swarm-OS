@@ -385,7 +385,7 @@ def test_e29_e30_detached_and_e32_plugin_event():
                 await e.api(f"agents/{B}/resume", {})
             assert denied.value.code == 409
             await until(lambda: run.status == "FAILED")
-            assert run.has_data_gap
+            assert not run.has_data_gap
 
     asyncio.run(scenario())
 
@@ -661,5 +661,131 @@ def test_conflict_ack_before_close():
                 with pytest.raises(ConnectionClosed):
                     await ws.recv()
                 assert ws.close_code == 1008
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("package", [CENTRAL, HYBRID, PATROL])
+def test_startup_gate_and_context(package):
+    from swarm_common import Command, Stream, uid
+
+    async def scenario():
+        async with lab() as e:
+            if package == PATROL:
+                service = await e.s.start(SERVICE, [A, B])
+                await until(lambda: all("vision.target" in v["effective_capabilities"]
+                                        for v in e.g.link.views().values()))
+            a, b = e.agents[A], e.agents[B]
+            blocked, proceed = asyncio.Event(), asyncio.Event()
+            notices = []
+            for local in [e.g.local, a.local, b.local]:
+                async def capture(key, kind, body, *, reply_to=None, send=local.send, host=local.name):
+                    if kind == "run.activated":
+                        notices.append((host, body))
+                    await send(key, kind, body, reply_to=reply_to)
+
+                local.send = capture
+
+            if package == CENTRAL:
+                original = e.g.local.wait_ready
+
+                async def delay(*args):
+                    blocked.set()
+                    await proceed.wait()
+                    await original(*args)
+
+                e.g.local.wait_ready = delay
+            else:
+                original = b.client.handle_other
+
+                async def delay(ch, msg):
+                    if msg.msg_type == "run.activate":
+                        blocked.set()
+                        await proceed.wait()
+                    await original(ch, msg)
+
+                b.client.handle_other = delay
+
+            task = asyncio.create_task(e.s.start(package, [A, B], inputs=dict(params={"height": 7})))
+            try:
+                await asyncio.wait_for(blocked.wait(), 3)
+                await until(lambda: a.schedule.activated)
+                run = e.s.current_main_run
+                key = run.run_id
+                assert run.status == "STARTING" and not notices
+                for name, agent in e.agents.items():
+                    cfg = agent.schedule.configs[key]
+                    assert cfg["participants"] == [A, B]
+                    assert cfg["peers"] == [h for h in run.instances if h != name]
+                    assert cfg["inputs"]["params"]["height"] == 7
+                    assert all("control.basic" in cfg["capabilities"][n] for n in [A, B])
+                    assert all(cfg["device_profiles"][n]["agent_id"] == n for n in [A, B])
+                    assert not agent.schedule.running and not agent.client.can_control(key)
+                    cmd = Command(context_epoch=agent.epoch, cmd_id=uid("cmd"), cmd_seq=1, run_id=key,
+                                  capability="control.basic", action="arm", timestamp_ms=0)
+                    assert (await agent.motion.discrete(cmd)).error_code == 5002
+                    assert (await e.g.server.nodes[name].request(cmd)).error_code == 5002
+                    frame = Stream(context_epoch=agent.epoch, run_id=key, seq=1, mode="velocity",
+                                   frame="ENU", payload=dict(vx_e_mps=1, vy_n_mps=0, vz_u_mps=0), timestamp_ms=0)
+                    assert not agent.motion.stream(frame) and not agent.adapter.armed
+                assert not notices
+            finally:
+                proceed.set()
+            assert (await task).status == "RUNNING"
+            await until(lambda: len(notices) == len(run.instances))
+            assert {host for host, _ in notices} == set(run.instances)
+            assert len({data["started_at_ms"] for _, data in notices}) == 1
+            for host, data in notices:
+                assert data["run_id"] == key
+                assert data.get("context_epoch") == (None if host == "ground" else e.s.epochs[host])
+            await e.s.stop(key)
+            if package == PATROL:
+                await e.s.stop(service.run_id)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure", ["disconnect", "emergency", "cancel"])
+def test_interrupted_start_never_releases(failure):
+    async def scenario():
+        async with lab() as e:
+            agent = e.agents[B]
+            blocked, proceed = asyncio.Event(), asyncio.Event()
+            original = agent.client.handle_other
+            releases = []
+
+            async def delay(ch, msg):
+                if msg.msg_type == "run.activate":
+                    blocked.set()
+                    await proceed.wait()
+                await original(ch, msg)
+
+            agent.client.handle_other = delay
+            for node in e.g.server.nodes.values():
+                def trace(stage, msg):
+                    if stage == "enqueue" and msg.msg_type == "run.running":
+                        releases.append(msg)
+                node.control.trace = trace
+
+            task = asyncio.create_task(e.s.start(HYBRID, [A, B]))
+            try:
+                await asyncio.wait_for(blocked.wait(), 3)
+                await until(lambda: e.agents[A].schedule.activated)
+                if failure == "disconnect":
+                    await e.g.server.nodes[A].control.socket.close()
+                    await until(lambda: not e.agents[A].active)
+                elif failure == "emergency":
+                    assert (await e.g.link.emergency(A, "DEVICE", "hold"))["status"] == "ACCEPTED"
+                else:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+            finally:
+                proceed.set()
+            if not task.cancelled():
+                assert (await task).status in ("STOPPED", "FAILED")
+            await until(lambda: not e.s.supervisor.children and all(
+                not a.active and not a.supervisor.children for a in e.agents.values()))
+            assert not releases and all(not a.schedule.running for a in e.agents.values())
 
     asyncio.run(scenario())

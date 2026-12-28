@@ -26,6 +26,7 @@ async def flying():
     agent.motion.clear_holding = lambda *_: True
     await agent.start(dict(run_id="r", kind="main_task", component_role=None,
                            grant_control=True, package_id="central", version="1", manifest_hash="hash"))
+    assert agent.schedule.release("r")
     for action in ("arm", "takeoff"):
         ack = await agent.motion.discrete(command(agent, action))
         assert ack.status == "ACCEPTED"

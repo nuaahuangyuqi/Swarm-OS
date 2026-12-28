@@ -151,7 +151,9 @@ def test_activation_revoke_replay():
     assert schedule.remove("s1") and schedule.active == "r1"
     for _ in range(2):
         assert ActivateAck(**schedule.activate("r1")).status == "ACTIVATED"
-    assert schedule.activated and schedule.snapshot(1).running_instances[0]["status"] == "RUNNING"
+    assert schedule.activated and schedule.snapshot(1).running_instances[0]["status"] == "STARTING"
+    assert schedule.release("r1") and not schedule.release("r1")
+    assert schedule.snapshot(1).running_instances[0]["status"] == "RUNNING"
     assert schedule.revoke("r1") and schedule.activate("r1")["error_code"] == 5002
     schedule.remove("r1")
     for i in range(127):
@@ -207,7 +209,10 @@ def test_control_gate_checks_epoch():
         name, data = agent.control.send.call_args.args
         assert name == "run.activate_ack"
         assert ActivateAck(**data).status == ("ACTIVATED" if epoch == 1 else "REJECTED")
-        assert agent.can_control("r1") == (epoch == 1)
+        assert not agent.can_control("r1")
+    asyncio.run(agent.handle_other(agent.control, message("run.running", run_id="r1",
+                                                        context_epoch=1, started_at_ms=0)))
+    assert agent.can_control("r1")
 
 
 def test_recover_services():
@@ -271,3 +276,45 @@ def test_origins(origins):
             ws.close.assert_awaited_once_with(1008)
         else:
             assert ws.send_json.call_args.args[0]["payload"] == store.snapshot()
+
+
+def test_release_is_bound_to_current_activation():
+    async def scenario():
+        schedule = Schedule()
+        await schedule.start(CFG, AsyncMock())
+        agent = client(None, schedule)
+        agent.control = Mock(closed=False)
+        agent.local = SimpleNamespace(ready={"r1"}, send=AsyncMock())
+
+        async def release(run="r1", epoch=1, channel=None):
+            msg = message("run.running", run_id=run, context_epoch=epoch, started_at_ms=42)
+            msg.run_id = run
+            await agent.handle_other(channel or agent.control, msg)
+
+        await release()
+        assert not schedule.running
+        schedule.activate("r1")
+        await release("r2")
+        await release(epoch=2)
+        await release(channel=Mock(closed=False))
+        agent.control.closed = True
+        await release()
+        assert not schedule.running
+        agent.local.send.assert_not_awaited()
+        agent.control.closed = False
+        queued_at = monotonic()
+        await release()
+        await release()
+        assert schedule.running and agent.can_control("r1", monotonic())
+        assert not agent.can_control("r1", queued_at)
+        cmd = message("control.discrete", cmd_id="cmd-123456abcdef", cmd_seq=1, context_epoch=1,
+                      run_id="r1", capability="control.basic", action="arm", timestamp_ms=0)
+        await agent.command(agent.control, cmd, queued_at)
+        assert agent.control.send.call_args.args[1]["error_code"] == 5002
+        schedule.revoke("r1")
+        await release()
+        assert not schedule.running
+        agent.local.send.assert_awaited_once_with("r1", "run.activated",
+                                                 dict(run_id="r1", context_epoch=1, started_at_ms=42))
+
+    asyncio.run(scenario())

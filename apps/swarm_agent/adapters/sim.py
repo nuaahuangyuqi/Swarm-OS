@@ -5,12 +5,17 @@ from typing import Literal
 
 from swarm_common import Sample, Stream
 from swarm_common.coords import LocalFrameOffset
+from .base import ExecResult
 
 
 class SimAdapter:
     hardware_capabilities = ["telemetry.pose", "control.l0_raw"]
 
-    def __init__(self, offset=None):
+    def __init__(self, offset=None, *, device_profile=None):
+        self.device_profile = device_profile
+        self.in_safe_hold = False
+        self.control_active = False
+        self.hold_mode = "HOLD"
         self.offset = offset or LocalFrameOffset()
         self.device_connected = False
         self.armed = self.in_air = False
@@ -41,7 +46,7 @@ class SimAdapter:
         if active:
             self.velocity = (0, 0, 0)
 
-    def set_emergency_behavior(self, mode: Literal["accept", "reject", "timeout"]):
+    def set_emergency_behavior(self, mode: Literal["accept", "reject", "timeout", "unconfirmed"]):
         self.emergency_behavior = mode
 
     def _step(self):
@@ -78,31 +83,49 @@ class SimAdapter:
         self.velocity = (0, 0, 0)
         self.in_air = z > 0
 
-    async def execute(self, action, params, motion_token):
-        if not self.device_connected or self.rc_override or self.takeover_seen:
-            return False
+    async def execute(self, action, params, motion_token) -> ExecResult:
+        if not self.device_connected:
+            return ExecResult(False, 2002, "设备未连接")
+        if self.rc_override or self.takeover_seen:
+            return ExecResult(False, 2004, "飞手已接管")
         self._step()
         if action == "arm":
             self.armed = True
         elif action == "disarm" and not self.in_air:
             self.armed = False
         elif action == "takeoff" and self.armed:
-            height = float(params.get("altitude_rel_m", params.get("altitude_m", 2)))
-            if not math.isfinite(height) or height <= 0:
-                return False
+            height = params.get("altitude_rel_m", params.get("altitude_m", 2))
+            if type(height) not in (int, float) or not math.isfinite(height) or height <= 0:
+                return ExecResult(False, 1001, "起飞高度须为有限正数")
             self.z = height
             self.in_air = True
         elif action == "goto_enu" and self.armed:
-            self._position(params)
+            try:
+                self._position(params)
+            except (KeyError, TypeError, ValueError):
+                return ExecResult(False, 1001, "无效 ENU 位置")
         elif action == "land":
             self.z = 0
             self.in_air = False
+        elif action in ("takeoff", "goto_enu"):
+            return ExecResult(False, 2003, "设备未解锁")
+        elif action == "disarm":
+            return ExecResult(False, 2003, "空中禁止上锁")
         elif action != "hold":
-            return False
+            return ExecResult(False, 1001, f"未知动作 {action}")
+        self.control_active = True
+        self.in_safe_hold = action == "hold"
         self.last_token = motion_token
         self.velocity = (0, 0, 0)
-        self.flight_mode = action.upper()
-        return True
+        self.flight_mode = self.hold_mode if self.in_safe_hold else action.upper()
+        return ExecResult(True)
+
+    def release_control(self) -> None:
+        self.cancel_motion()
+        self.control_active = False
+        self.last_token = None
+        if not self.in_safe_hold and self.flight_mode != "LAND":
+            self.flight_mode = "IDLE"
 
     def cancel_motion(self):
         self._step()
@@ -129,6 +152,8 @@ class SimAdapter:
             if not all(map(math.isfinite, (x, y, z))):
                 return False
             self.velocity = (x, y, z)
+        self.control_active = True
+        self.in_safe_hold = False
         self.flight_mode = frame.mode.upper()
         return True
 
@@ -139,7 +164,9 @@ class SimAdapter:
             raise TimeoutError("设备反馈超时")
         self._step()
         self.velocity = (0, 0, 0)
-        self.flight_mode = "LAND" if land else "HOLD"
+        self.control_active = False
+        self.in_safe_hold = not land and self.emergency_behavior != "unconfirmed"
+        self.flight_mode = "LAND" if land else self.hold_mode
         if land:
             self.z = 0
             self.in_air = False

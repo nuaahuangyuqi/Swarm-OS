@@ -4,7 +4,8 @@ from swarm_sdk import SwarmSDK
 
 
 async def main():
-    async with SwarmSDK() as sdk:
+    async with SwarmSDK(auto_wait=False) as sdk:
+        await sdk.signal_ready()
         denied = await sdk.send_discrete("control.basic", "arm", {})
         while True:
             sample = await sdk.get_telemetry()

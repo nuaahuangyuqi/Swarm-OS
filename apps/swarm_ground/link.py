@@ -173,6 +173,8 @@ class GroundLink:
 
     def authorized(self, name, run):
         node = self.nodes.get(name)
+        if run and run.status == "STARTING" and name in run.participants:
+            raise GroundError(5002, "主任务尚未放行")
         if (not run or run.run_id != self.state.run or run.status != "RUNNING" or name not in run.participants
                 or name in self.state.cleaning or not node.online or node.conflict
                 or node.epoch != self.scheduler.epochs.get(name)):
@@ -202,7 +204,15 @@ class GroundLink:
                          context_epoch=node.epoch, emergency_seq=self.emergency_seq[name])
         msg = Envelope(sender="ground", target=name, run_id=target,
                        msg_type="control.emergency", payload=body.model_dump())
-        reply = await ch.calls.request(msg, ch, node.config.rpc_timeout_ms)
+        starting = run and run.status == "STARTING" and name in run.participants
+        if starting:
+            # 先封住启动提交窗口，急停仍优先于普通 run.stop 下发。
+            run.status = "STOPPING"
+        try:
+            reply = await ch.calls.request(msg, ch, node.config.rpc_timeout_ms)
+        finally:
+            if starting:
+                await self.scheduler.stop(run.run_id)
         if reply.outcome == "TIMEOUT_UNKNOWN":
             self.store.event(dict(code="EMERGENCY_TIMEOUT", severity="CRITICAL", agent_id=name,
                                   timestamp_ms=now_ms(), message="急停结果未知，请核对设备遥测"))
