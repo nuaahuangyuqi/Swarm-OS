@@ -81,12 +81,16 @@ class GroundLink:
                 package = installed.get((item["package_id"], item["version"]))
                 if not package or package["kind"] != "service":
                     continue
+                run = self.scheduler.active_services.get(item["run_id"])
+                if run and (run.package_id != package["package_id"]
+                            or run.component_hashes.get("agent") != package["component_hashes"].get("agent")):
+                    continue
                 item = {**item, **package}
             instances.append(item)
         return state.model_copy(update={"running_instances": instances})
 
     def hello(self, node, hello, restarted):
-        self.installed[node.name] = hello.installed_packages
+        self.installed[node.name] = hello.model_dump(include={"installed_packages"})["installed_packages"]
         self.identity[node.name] = hello.model_dump(include={"device_id", "device_type", "adapter_type", "source_type",
                                                           "hardware_capabilities", "agent_boot_id"})
         self.last_seen[node.name] = time.monotonic()
@@ -98,6 +102,7 @@ class GroundLink:
         if pending and node.name not in self.state.cleaning:
             self.state.cleaning[node.name] = pending
         self.scheduler.recover_services(node.name)
+        self.scheduler.check_services(node.name)
         return action, expected
 
     def connected(self, node, channel):
@@ -190,12 +195,22 @@ class GroundLink:
         return await node.request(cmd)
 
     async def emergency(self, name, scope, action, run_id=None):
+        started = time.monotonic()
         node = self.nodes.get(name)
-        if not node or not node.online or node.conflict:
-            return dict(status="NOT_SENT", error_code=2001)
         run = self.scheduler.current_main_run
-        if scope == "TASK" and (not run_id or self.state.run != run_id or name not in run.participants):
+        involved = (run is not None and run.status in ("STARTING", "RUNNING", "STOPPING")
+                    and name in run.participants)
+        if scope == "TASK" and (not involved or run_id != run.run_id):
             raise GroundError(6001, "急停任务不匹配")
+
+        def record(outcome, cmd_id=None):
+            self.store.event(dict(code="EMERGENCY_DECISION", timestamp_ms=now_ms(), agent_id=name,
+                                  run_id=run.run_id if involved else None, cmd_id=cmd_id, scope=scope,
+                                  outcome=outcome, decision_ms=(time.monotonic() - started) * 1000))
+
+        if not node or not node.online or node.control.closed or node.conflict:
+            record("NOT_SENT")
+            return dict(status="NOT_SENT", error_code=2001)
         ch = node.control
         self.emergency_seq[name] += 1
         target = run_id if scope == "TASK" else None
@@ -204,19 +219,23 @@ class GroundLink:
                          context_epoch=node.epoch, emergency_seq=self.emergency_seq[name])
         msg = Envelope(sender="ground", target=name, run_id=target,
                        msg_type="control.emergency", payload=body.model_dump())
-        starting = run and run.status == "STARTING" and name in run.participants
-        if starting:
-            # 先封住启动提交窗口，急停仍优先于普通 run.stop 下发。
+        # P0 先发，避免普通 stop 抢先改变授权版本。等待期间禁止启动提交和 P3 抢占。
+        previous = run.status if involved else None
+        if previous in ("STARTING", "RUNNING"):
             run.status = "STOPPING"
         try:
             reply = await ch.calls.request(msg, ch, node.config.rpc_timeout_ms)
-        finally:
-            if starting:
-                await self.scheduler.stop(run.run_id)
+        except asyncio.CancelledError:
+            if previous in ("STARTING", "RUNNING"):
+                self.scheduler.finish(run, "STOPPED")
+            raise
+        record(reply.outcome, body.cmd_id)
+        if previous in ("STARTING", "RUNNING") and run.status == "STOPPING":
+            if previous == "STARTING" or reply.outcome in ("ACCEPTED", "TIMEOUT_UNKNOWN") or reply.error_code == 2003:
+                self.scheduler.finish(run, "STOPPED")
+            elif run.run_id not in self.scheduler.stopping:
+                run.status = previous
         if reply.outcome == "TIMEOUT_UNKNOWN":
             self.store.event(dict(code="EMERGENCY_TIMEOUT", severity="CRITICAL", agent_id=name,
                                   timestamp_ms=now_ms(), message="急停结果未知，请核对设备遥测"))
-        if reply.outcome in ("ACCEPTED", "TIMEOUT_UNKNOWN") or reply.error_code == 2003:
-            if run and name in run.participants and self.state.run == run.run_id:
-                await self.scheduler.stop(run.run_id)
         return reply.ack.wire() if reply.ack else dict(status=reply.outcome)

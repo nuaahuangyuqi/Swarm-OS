@@ -789,3 +789,83 @@ def test_interrupted_start_never_releases(failure):
             assert not releases and all(not a.schedule.running for a in e.agents.values())
 
     asyncio.run(scenario())
+
+
+def test_stopping_holds_lock_until_ground_reaped():
+    async def scenario():
+        async with lab() as e:
+            service = await e.s.start(SERVICE, [A])
+            run = await e.s.start(PATROL, [A])
+            await until(lambda: run.result is not None)
+            entered, release = asyncio.Event(), asyncio.Event()
+            original = e.s.supervisor.stop
+
+            async def delayed(key):
+                if key == run.run_id:
+                    entered.set()
+                    await release.wait()
+                await original(key)
+
+            e.s.supervisor.stop = delayed
+            stop = asyncio.create_task(e.s.stop(run.run_id))
+            try:
+                await asyncio.wait_for(entered.wait(), 2)
+                await e.clean()
+                assert run.status == "STOPPING" and run.ended_at_ms is None
+                assert not stop.done() and e.g.server.router.closed
+                with pytest.raises(GroundError) as busy:
+                    e.s.check(CENTRAL, [B])
+                assert busy.value.body["error_code"] == 5001
+                # run.stop 已撤权，旧任务范围急停不能变成设备级指令。
+                reply = await e.g.link.emergency(A, "TASK", "land", run.run_id)
+                assert reply["status"] == "REJECTED" and reply["error_code"] == 6005
+                assert (await e.g.link.emergency(A, "DEVICE", "hold"))["status"] == "ACCEPTED"
+                assert run.status == "STOPPING"
+            finally:
+                release.set()
+            await stop
+            assert run.status == "STOPPED" and run.ended_at_ms
+            e.s.check(CENTRAL, [B])
+            await e.s.stop(service.run_id)
+
+    asyncio.run(scenario())
+
+
+def test_emergency_measurements_and_unknown_not_retried():
+    async def scenario():
+        async with lab((A,)) as e:
+            service = await e.s.start(SERVICE, [A])
+            run = await e.s.start(PATROL, [A])
+            await until(lambda: run.result is not None)
+            agent = e.agents[A]
+            link = e.g.link
+            with pytest.raises(GroundError) as error:
+                await link.emergency(A, "TASK", "hold", "stale")
+            assert error.value.body["error_code"] == 6001 and agent.active == run.run_id
+            assert (await link.emergency(B, "DEVICE", "hold"))["status"] == "NOT_SENT"
+            calls = []
+
+            async def timeout():
+                calls.append(agent.active)
+                assert agent.motion.state == "DETACHED" and not agent.adapter.control_active
+                raise TimeoutError
+
+            agent.adapter.emergency_hold = timeout
+            reply = await link.emergency(A, "TASK", "hold", run.run_id)
+            assert reply["status"] == "TIMEOUT_UNKNOWN" and calls == [None]
+            await until(lambda: run.status == "STOPPED" and run.run_id not in agent.supervisor.children)
+            await e.clean()
+            events = list(e.g.store.recent_events)
+            decision = next(x for x in events if x["code"] == "EMERGENCY_DECISION" and x["agent_id"] == A)
+            assert decision["outcome"] == "TIMEOUT_UNKNOWN" and decision["decision_ms"] >= 0
+            revoked = next(x for x in events if x["code"] == "EMERGENCY_TRIGGERED")
+            assert revoked["detail"]["cmd_id"] == decision["cmd_id"]
+            assert revoked["detail"]["revoke_ms"] >= 0
+            reaped = next(x for x in events if x["code"] == "PROCESS_REAPED" and x["source"] == A)
+            assert reaped["run_id"] == run.run_id and reaped["detail"]["process_exit_ms"] >= 0
+            assert any(x["code"] == "EMERGENCY_TIMEOUT" and x.get("source") == A
+                       and x["severity"] == "CRITICAL" for x in events)
+            assert calls == [None] and agent.motion.state == "DETACHED"
+            await e.s.stop(service.run_id)
+
+    asyncio.run(scenario())

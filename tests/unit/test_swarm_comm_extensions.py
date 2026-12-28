@@ -318,3 +318,43 @@ def test_release_is_bound_to_current_activation():
                                                  dict(run_id="r1", context_epoch=1, started_at_ms=42))
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["epoch", "run", "link", "boot", "sequence", "ttl", "channel"])
+def test_emergency_rechecks_before_dispatch(change):
+    async def scenario():
+        handler = AsyncMock()
+        agent = client(handler)
+        ch = agent.control = Mock(closed=False)
+        gate = EmergencyGate("link", "boot")
+        request = emergency()
+        request.payload.update(scope="TASK", target_run_id="r1")
+
+        async def delay(payload):
+            if change == "epoch":
+                agent.state.context_epoch += 1
+            elif change == "run":
+                agent.state.active_run_id = "r2"
+            elif change == "link":
+                gate.link = "new-link"
+            elif change == "boot":
+                gate.boot = "new-boot"
+            elif change == "sequence":
+                gate.seq = 1
+            elif change == "ttl":
+                await asyncio.sleep(0.01)
+            else:
+                agent.control = Mock(closed=False)
+
+        if change == "ttl":
+            request.payload["ttl_ms"] = 1
+        agent.before_dispatch = delay
+        await agent.emergency(ch, gate, request, monotonic())
+        handler.assert_not_awaited()
+        if change == "channel":
+            ch.send.assert_not_called()
+        else:
+            ack = ch.send.call_args.args[1]
+            assert ack["status"] == "REJECTED" and ack["message"] == change
+
+    asyncio.run(scenario())

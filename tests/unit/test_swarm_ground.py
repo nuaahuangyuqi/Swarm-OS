@@ -173,3 +173,75 @@ def test_component_capabilities(tmp_path, mode, roles):
     data["effective_capabilities"] = ["agent.only" if "agent" in roles else "ground.only"]
     _, _, hashes = preflight(reg, {NAME: data}, pkg.manifest.package_id, [NAME])
     assert set(hashes) == roles and "agent" not in pkg.component_hashes
+
+
+def test_monitor_loss_thresholds_and_latched_gap(ground):
+    from swarm_common.models import RunInputs
+    from swarm_ground.scheduler import make_run
+
+    async def scenario():
+        scheduler, link = ground.scheduler, ground.link
+        pkg = ground.registry.packages["pkg.mock.central"]
+        run = make_run("r", pkg, [NAME], RunInputs(spatial=dict(type="none", frame="LOCAL_ENU", points=[])), None)
+        run.status = run.instances["ground"].status = "RUNNING"
+        scheduler.current_main_run = run
+        link.state.run = run.run_id
+        link.last_seen[NAME] = 0
+        participant = run.participants[NAME]
+        for now in (2.1, 4.9, 5.0):
+            scheduler.evaluate(run, now)
+            assert not run.has_data_gap and not participant.has_data_gap
+        scheduler.evaluate(run, 5.01)
+        assert participant.status == "LOST" and participant.has_data_gap and run.has_data_gap
+        state = State(context_epoch=1, control_state="HOLDING", active_run_id="r", active_motion_source=None,
+                      device_connected=True, effective_capabilities=[], running_instances=[])
+        scheduler.observe(link.nodes[NAME], state)
+        link.last_seen[NAME] = 6
+        scheduler.evaluate(run, 6)
+        assert participant.status == "HOLDING" and participant.has_data_gap and run.has_data_gap
+        scheduler.evaluate(run, 12)
+        scheduler.evaluate(run, 26.99)
+        assert run.status == "RUNNING"
+        scheduler.evaluate(run, 27)
+        assert run.status == "FAILED" and participant.status == "LOST"
+        await asyncio.gather(*scheduler.cleanup)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("change", ["missing", "version", "hash", "manifest"])
+def test_handshake_replaces_service_evidence(ground, change):
+    from swarm_common import Hello
+
+    async def scenario():
+        link, scheduler = ground.link, ground.scheduler
+        node = link.nodes[NAME]
+        pkg = ground.registry.packages["pkg.mock.perception"]
+        package = dict(pkg.identity(), components=["agent"])
+        items = [dict(run_id=key, kind="service", status="RUNNING", package_id=pkg.manifest.package_id,
+                      version=pkg.manifest.version, state_seq=2) for key in ("s1", "s2")]
+        hello = Hello(agent_id=NAME, device_id="dev", device_token="test", source_type="sim",
+                      adapter_type="sim", agent_boot_id="boot", active_motion_source=None,
+                      context_epoch=1, control_state="IDLE", active_run_id=None, device_connected=True,
+                      hardware_capabilities=[], effective_capabilities=[], installed_packages=[package],
+                      running_instances=items)
+        link.hello(node, hello, False)
+        assert set(scheduler.active_services) == {"s1", "s2"}
+        hello.running_instances = items[1:]
+        link.hello(node, hello, False)
+        assert set(link.state.service_instances) == {(NAME, "s2")}
+        assert set(scheduler.active_services) == {"s2"}
+        if change == "missing":
+            hello.installed_packages = []
+        elif change == "version":
+            hello.installed_packages = [dict(package, version="wrong")]
+        elif change == "hash":
+            hello.installed_packages = [dict(package, component_hashes={"agent": "wrong"})]
+        else:
+            hello.installed_packages = [dict(package, manifest_hash="wrong")]
+        link.hello(node, hello, True)
+        assert link.installed[NAME] == hello.installed_packages
+        assert not link.state.service_instances and not link.state.services and not scheduler.active_services
+        await asyncio.gather(*scheduler.cleanup)
+
+    asyncio.run(scenario())

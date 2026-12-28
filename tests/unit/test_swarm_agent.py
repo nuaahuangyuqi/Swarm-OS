@@ -111,3 +111,110 @@ def test_failed_protective_hold_detaches():
         assert agent.epoch == 3 and agent.motion.resume("r", 2) == 6001
 
     asyncio.run(scenario())
+
+
+def test_adapter_result_and_release():
+    from unittest.mock import Mock
+    from swarm_agent.adapters.base import ExecResult
+
+    async def scenario():
+        agent = await flying()
+        adapter, motion = agent.adapter, agent.motion
+        adapter.release_control = Mock(wraps=adapter.release_control)
+        adapter.cancel_motion = Mock(wraps=adapter.cancel_motion)
+        assert adapter.device_profile is None
+        result = await adapter.execute("disarm", {}, 1)
+        assert isinstance(result, ExecResult) and not result.accepted
+        ack = await motion.discrete(command(agent, "disarm"))
+        assert ack.status == "REJECTED" and ack.error_code == result.error_code == 2003
+        assert ack.message == result.message and ack.message
+        ack = await motion.discrete(command(agent, "takeoff", altitude_rel_m=-1))
+        assert ack.error_code == 1001 and ack.message
+        assert adapter.control_active and adapter.cancel_motion.called
+        adapter.release_control.assert_not_called()
+        agent.schedule.revoke("r")
+        adapter.release_control.assert_called_once()
+        assert not adapter.control_active and adapter.velocity == (0, 0, 0)
+
+    asyncio.run(scenario())
+
+
+def test_hold_transitions_and_resume_conditions():
+    async def scenario():
+        agent = await flying()
+        adapter, motion = agent.adapter, agent.motion
+        adapter.hold_mode = "BRAKE"
+        adapter.set_emergency_behavior("unconfirmed")
+        sent = asyncio.Event()
+        allow = asyncio.Event()
+        original = adapter.emergency_hold
+
+        async def delayed():
+            sent.set()
+            await allow.wait()
+            return await original()
+
+        adapter.emergency_hold = delayed
+        await motion.watchdog(2.0)
+        assert motion.state == "ACTIVE"
+        task = asyncio.create_task(motion.watchdog(2.01))
+        await sent.wait()
+        assert motion.hold_feedback == "SENT" and motion.state == "HOLDING"
+        allow.set()
+        await asyncio.sleep(0)
+        assert motion.hold_feedback == "ACCEPTED" and adapter.flight_mode == "BRAKE"
+        adapter.in_safe_hold = True
+        await task
+        assert motion.hold_feedback == "CONFIRMED" and motion.resume("r", 2) == 2003
+        await motion.watchdog(0)
+        assert motion.resume("other", 2) == 6001
+        assert motion.resume("r", 1) == 6005
+        for field in ("armed", "device_connected", "rc_override", "takeover_seen", "in_safe_hold"):
+            old = getattr(adapter, field)
+            setattr(adapter, field, not old)
+            assert motion.resume("r", 2) and motion.state == "HOLDING"
+            setattr(adapter, field, old)
+        assert motion.resume("r", 2) is None and motion.state == "ACTIVE"
+        assert motion.resume("r", 2) == 6003
+        adapter.set_emergency_behavior("accept")
+        await motion.watchdog(0, stale_stream=True)
+        adapter.armed = False
+        await motion.watchdog(0)
+        assert motion.state == "DETACHED" and not agent.active
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+@pytest.mark.parametrize("case", ["reject", "unconfirmed", "timeout", "device", "pilot"])
+def test_protection_failure_releases(case, monkeypatch):
+    from unittest.mock import Mock
+
+    async def scenario():
+        agent = await flying()
+        motion, adapter = agent.motion, agent.adapter
+        motion.notify = Mock()
+        adapter.release_control = Mock(wraps=adapter.release_control)
+        monkeypatch.setattr("swarm_agent.arbitrator.monotonic", lambda: 10.0)
+        if case == "device":
+            adapter.set_connected(False)
+            await motion.watchdog(0)
+            monkeypatch.setattr("swarm_agent.arbitrator.monotonic", lambda: 11.5)
+            await motion.watchdog(0)
+            assert agent.active and motion.state == "ACTIVE"
+            monkeypatch.setattr("swarm_agent.arbitrator.monotonic", lambda: 11.51)
+        elif case == "pilot":
+            adapter.set_rc_override(True)
+            adapter.set_rc_override(False)
+        else:
+            adapter.set_emergency_behavior(case)
+            motion.last_stream = 9.5
+            await motion.watchdog(0)
+            assert motion.state == "ACTIVE"
+            motion.last_stream = 9.49
+        await motion.watchdog(0)
+        assert motion.state == "DETACHED" and not agent.active and motion.source is None
+        assert motion.notify.call_args.args[1] == "CRITICAL"
+        adapter.release_control.assert_called_once()
+        assert motion.resume("r", 2) == 6001
+
+    asyncio.run(scenario())

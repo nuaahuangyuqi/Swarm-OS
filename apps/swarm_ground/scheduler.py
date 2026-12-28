@@ -97,6 +97,8 @@ class RunScheduler:
                 if run.status == "STARTING":
                     self.finish(run, "STOPPED")
                 raise
+        if run.run_id in self.stopping:
+            await asyncio.shield(self.stopping[run.run_id])
         return run
 
     async def phase(self, jobs):
@@ -300,13 +302,16 @@ class RunScheduler:
             if item.status == "FAILED" or (run.status == "STARTING" and item.status == "SUCCEEDED"):
                 self.finish(run, "FAILED")
 
-    def observe(self, node, state):
+    def check_services(self, name):
         # 同机其他服务的快照不能替代本服务。重连后也要识别离线期间消失的实例。
         for key, service in list(self.active_services.items()):
-            if (service.status == "RUNNING" and node.name in service.instances
-                    and (node.name, key) not in self.link.state.service_instances):
-                service.instances[node.name].status = "FAILED"
+            if (service.status == "RUNNING" and name in service.instances
+                    and (name, key) not in self.link.state.service_instances):
+                service.instances[name].status = "FAILED"
                 self.finish(service, "FAILED")
+
+    def observe(self, node, state):
+        self.check_services(node.name)
         run = self.current_main_run
         if not run or node.name not in run.participants:
             return
@@ -324,6 +329,27 @@ class RunScheduler:
             match = next((i for i in state.running_instances if i["run_id"] == run.run_id), None)
             item.status = match["status"] if match else "FAILED"
 
+    def evaluate(self, run, now):
+        for name, participant in run.participants.items():
+            node = self.link.nodes[name]
+            if node.control:
+                self.link.last_seen[name] = node.control.last_seen
+            participant.silent_duration_ms = int(1000 * max(0, now - self.link.last_seen[name]))
+            if participant.silent_duration_ms > 5000:
+                participant.has_data_gap = run.has_data_gap = True
+                participant.status = "LOST"
+                item = run.instances.get(name)
+                if item and item.status in ("STARTING", "RUNNING"):
+                    item.status = "LOST"
+        if run.participants and all(p.status == "LOST" for p in run.participants.values()):
+            self.lost_since.setdefault(run.run_id, now)
+        else:
+            self.lost_since.pop(run.run_id, None)
+        status = evaluate_run_status(run.status, run.instances, run.participants,
+                                     all_lost_duration_s=now - self.lost_since.get(run.run_id, now))
+        if status in TERMINAL:
+            self.finish(run, status)
+
     async def monitor(self):
         while True:
             await asyncio.sleep(0.05)
@@ -333,23 +359,4 @@ class RunScheduler:
                     self.finish(run, "FAILED")
                 if not run or run.status != "RUNNING":
                     continue
-                now = time.monotonic()
-                for name, participant in run.participants.items():
-                    node = self.link.nodes[name]
-                    if node.control:
-                        self.link.last_seen[name] = node.control.last_seen
-                    participant.silent_duration_ms = int(1000 * max(0, now - self.link.last_seen[name]))
-                    if participant.silent_duration_ms > 5000:
-                        participant.has_data_gap = run.has_data_gap = True
-                        participant.status = "LOST"
-                        item = run.instances.get(name)
-                        if item and item.status in ("STARTING", "RUNNING"):
-                            item.status = "LOST"
-                if run.participants and all(p.status == "LOST" for p in run.participants.values()):
-                    self.lost_since.setdefault(run.run_id, now)
-                else:
-                    self.lost_since.pop(run.run_id, None)
-                status = evaluate_run_status(run.status, run.instances, run.participants,
-                                             all_lost_duration_s=now - self.lost_since.get(run.run_id, now))
-                if status in TERMINAL:
-                    self.finish(run, status)
+                self.evaluate(run, time.monotonic())

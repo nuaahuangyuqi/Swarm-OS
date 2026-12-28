@@ -1,10 +1,10 @@
 # STATE.md · 开发热记忆（唯一进度真相）
 
 - **初始审计基线**：Git `c23257111c4ff2a6d738848ef6860fc4143358ea`
-- **最近已验收批次**：Batch 03 / T05–T06（基于 `a30447c` 的未提交工作区，含新增 `packages/swarm_sdk/ctx.py` 与 `tests/unit/test_process_ready.py`，安全关键独立验收通过，归档见 [batch-03-T05-T06.md](archive/batch-03-T05-T06.md)，尚未提交 Git）
-- **最近有记录的完整回归**：基于 `a30447c` 的未提交工作区，unit + integration 137 passed（0 xfailed，T01 早放行基线已转绿），M4 smoke 通过（Batch 03 独立验收实跑）
-- **当前阶段**：阶段 1 · 启动与保护（首个退出目标“任一必需节点未完成放行前，全队零有效运动输出”已达成，继续收尾停止/保护/急停）
-- **当前批次**：`Batch 04` 进行中（目标：`T07` + `T08` + `T09` + `T10`，阶段 1 全量收尾）
+- **最近已验收批次**：Batch 04 / T07–T10（阶段 1 全量收官，安全关键独立验收通过；部分改动已入 `5fcabe7`，其余改动仍在当前未提交工作区，归档见 [batch-04-T07-T10.md](archive/batch-04-T07-T10.md)）
+- **最近有记录的完整回归**：基于 `5fcabe7` 的未提交工作区，unit + integration 160 passed（0 xfailed），M4 smoke 与 faults --trials 1 通过（Batch 04 独立验收实跑）
+- **当前阶段**：阶段 2 · 单机动作闭环（节点 1 `T01–T10` 已全部完成）
+- **当前批次**：`Batch 05` 进行中（目标：`T11`–`T15`，节点 2 单机动作闭环全量）
 - **外部真机基线**：`the-ninth-moon/drone_ws` — ROS 1 `master · v2.1-ros1`（优先）/ ROS 2 `ros2-humble · v2.1-ros2`（预留）
 - **排除范围**：`web_ui` 前端实现延期；不引入 `drone_server` UDP v2.1 与 `sim_uav`；不改 `docs/m4_experiments/` 历史报告
 
@@ -21,10 +21,10 @@
 - [x] `T04` P0 清单与按组件预部署（无端侧源码不崩、首节点参考核验）
 - [x] `T05` P0 子进程就绪与上下文（`instance.ready`、集中式 `peers` 为空）
 - [x] `T06` P0 全局启动屏障（`run.running` 放行门控）
-- [ ] `T07` P0 停止与清理（`RECONCILING`、多服务 `installed_packages` 核验）
-- [ ] `T08` P0 Adapter 契约（`ExecResult`、`in_safe_hold`、`release_control`）
-- [ ] `T09` P0 保护与异常退出（`control_state` 唯一权威归仲裁器）
-- [ ] `T10` P0 急停时序（P0 优先与结果记录）
+- [x] `T07` P0 停止与清理（`RECONCILING`、多服务 `installed_packages` 核验）
+- [x] `T08` P0 Adapter 契约（`ExecResult`、`in_safe_hold`、`release_control`）
+- [x] `T09` P0 保护与异常退出（`control_state` 唯一权威归仲裁器）
+- [x] `T10` P0 急停时序（P0 优先与结果记录）
 
 **节点 2 · 单机动作闭环**
 - [ ] `T11` P0 四态交付与统一幂等（IPC 接 `Ledger`、业务指纹、`cmd_seq`）
@@ -59,4 +59,4 @@
 - [ ] `T34` P2 双机联合实飞验收（`FLY`）
 
 ## 下一步
-- 用户提交 Batch 03 后，Codex 执行 **Batch 04：`T07`（停止与清理）+ `T08`（Adapter 契约）+ `T09`（保护与异常退出）+ `T10`（急停时序）**；完成后由 Gemini 按“安全关键”等级验收并收官阶段 1，进入节点 2（`T11–T15`）。
+- 用户提交 Batch 04 后，Codex 执行 **Batch 05（节点 2 · 单机动作闭环全量：`T11`–`T15`）**；完成后由 Gemini 按“安全关键”等级验收并进入节点 3（`T16–T24`）。

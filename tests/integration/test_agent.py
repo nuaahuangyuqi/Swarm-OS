@@ -379,3 +379,64 @@ def test_bad_frames_are_isolated(caplog):
             await g.call("run.stop", "r")
 
     asyncio.run(scenario())
+
+
+def test_airborne_process_crash_protects_before_detach():
+    async def scenario():
+        async with lab() as (g, a):
+            await g.start("s", "pkg.mock.perception")
+            await g.start("r", "pkg.mock.patrol")
+            await g.call("run.activate", "r", context_epoch=2)
+            g.release("r", 2)
+            await until(lambda: "r" in g.results)
+            assert (await g.command("r", 2, "takeoff")).outcome == "ACCEPTED"
+            token = a.motion.motion_token
+            observed = []
+            hold = a.adapter.emergency_hold
+
+            async def track_hold():
+                observed.append((a.active, a.motion.motion_token, a.motion.state))
+                return await hold()
+
+            a.adapter.emergency_hold = track_hold
+            a.supervisor.children["r"].kill()
+            await until(lambda: "r" not in a.schedule.configs)
+            assert len(observed) == 1 and observed[0][0] == "r" and observed[0][1] > token
+            assert observed[0][2] == "HOLDING" and a.adapter.in_safe_hold
+            assert not a.active and a.motion.state == "DETACHED" and a.epoch == 3
+            a.client.holding_epoch = a.epoch
+            a.sync()
+            await until(lambda: g.node.sync.context_epoch == 3)
+            assert g.node.sync.control_state == "DETACHED" and "s" in a.supervisor.children
+            await g.call("run.stop", "s")
+
+    asyncio.run(scenario())
+
+
+def test_activation_ipc_close_does_not_disconnect_control():
+    async def scenario():
+        from websockets.exceptions import ConnectionClosed
+        async with lab() as (g, a):
+            await g.start("s", "pkg.mock.perception")
+            await g.start("r", "pkg.mock.patrol")
+            await g.call("run.activate", "r", context_epoch=2)
+            ch = g.node.control
+            original = a.local.send
+            closed = asyncio.Event()
+
+            async def fail(run, kind, data, **kwargs):
+                if kind == "run.activated":
+                    closed.set()
+                    a.supervisor.children[run].kill()
+                    raise ConnectionClosed(None, None)
+                await original(run, kind, data, **kwargs)
+
+            a.local.send = fail
+            g.release("r", 2)
+            await asyncio.wait_for(closed.wait(), 2)
+            before = ch.pongs
+            await until(lambda: not a.active and ch.pongs > before)
+            assert g.node.control is ch and g.node.connections == 1
+            assert (await g.call("run.stop", "s"))["status"] == "STOPPED"
+
+    asyncio.run(scenario())

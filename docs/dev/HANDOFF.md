@@ -2,58 +2,60 @@
 
 > 本文件**只存当前唯一活跃批次**。验收通过后由 Gemini 整份归档至 `docs/dev/archive/batch-XX-<Txx>.md`，再重置为空白模板。
 
-- **批次编号**：`Batch 04`
-- **目标任务**：`T07` + `T08` + `T09` + `T10`（停止与清理 + Adapter 契约 + 保护与异常退出 + 急停时序；阶段 1 全量收尾）
+- **批次编号**：`Batch 05`
+- **目标任务**：`T11` + `T12` + `T13` + `T14` + `T15`（节点 2 · 单机动作闭环全量：四态交付与统一幂等 + 方案 B 基础动作与原语 + `control.status` 动作回传 + `event.push` 与退出 + SDK `WaitResult`/256 LRU/`sdk.uav`）
 - **当前状态**：`ASSIGNED`（状态流转：`DRAFT` → `ASSIGNED` → `IN_REVIEW` → `ACCEPTED` / `REWORK`）
 
 ## 1. Gemini 派单（当前批次任务书）
 
-- **基线提交与既有改动**：派单时 HEAD 为 `a30447c30bd421a976bc3d7bf16fb04a451f2f99`，工作区含 Batch 03 已验收未提交改动（用户将先自行提交 Batch 03 后再触发本批执行；Codex 开工前须以 `git rev-parse HEAD` 和 `git status --short -uall` 核对并在第 2 节如实记录实际开工基线）。
-- **验收等级**：**安全关键**（涵盖停止撤权、单机清理隔离、看门狗保护、异常退出与急停时序）。按 `T07`、`T08`、`T09`、`T10` 分别给出结论，四项全部满足后整批通过。
+- **基线提交与既有改动**：派单时 HEAD 为 `5fcabe7ec117756f201f61b2dce7f9563c52d0ad`，工作区含 Batch 04 已验收未提交改动及归档（用户将先自行提交 Batch 04 后再触发本批执行；Codex 开工前须以 `git rev-parse HEAD` 和 `git status --short -uall` 核对并在第 2 节如实记录实际开工基线）。
+- **验收等级**：**安全关键**（涵盖控制交付四态、幂等防重放、原语托管抢占与旧令牌零输出、动作终态回传与断连/脱离安全唤醒）。按 `T11`–`T15` 分项给出结论，五项全部满足后整批通过。
 - **设计依据**（按需定位，不整篇读取）：
 
   | 任务 | 本地依据 | 重点核对 |
   | --- | --- | --- |
-  | T07 | [M0](../specs/M0-contracts.md) §06，[M1](../specs/M1-ground.md) §4.2，[M2](../specs/M2-agent.md) §5.1，D07，`docs/phase-0-audit.md` T07 | `STOPPING` 与 `STOPPED` 分离、`has_data_gap` 对齐 `LOST`（>5 s）、P1–P6 与 2/5/15 s、单机 `RECONCILING` 隔离、128 条重放边界、多服务按同次握手摘要恢复与重连清旧缓存 |
-  | T08 | [M2](../specs/M2-agent.md) §6.1–6.2，D04，`docs/phase-0-audit.md` T08 | `ExecResult`、`device_profile`、`in_safe_hold`、`release_control`；抢占只 `cancel_motion`，结束/撤权/脱离调 `release_control`；模式名与 `in_safe_hold` 解耦 |
-  | T09 | [M0](../specs/M0-contracts.md) §6.3，[M2](../specs/M2-agent.md) §3.1–3.5、§5.2，D05，`docs/phase-0-audit.md` T09 | 主任务异常退出先作废令牌并请求保护；`control_state` 唯一权威归仲裁器；`HOLD` 三态（`SENT→ACCEPTED→CONFIRMED`）与拒执/超时转 `DETACHED+CRITICAL`；断联 2 s/断流 500 ms/设备断连 1.5 s/接管/掉锁；`resume` 全前置条件 |
-  | T10 | [M1](../specs/M1-ground.md) §05，[M2](../specs/M2-agent.md) §3.2–3.3，[M4](../specs/M4-communication.md) A.3，`docs/phase-0-audit.md` T10 | P0 优先、启动中/运行中/收尾中急停与 `TASK`/`DEVICE` 范围；受理/拒绝/未发/超时未知四态；禁超时盲重发；分别记录判定、撤权、进程退出耗时 |
+  | T11 | [M0](../specs/M0-contracts.md) §7.2–7.3，[M1](../specs/M1-ground.md) §05，[M4](../specs/M4-communication.md) §04、A.3，D03、D06，`docs/phase-0-audit.md` T11 | 地空 ACK 两态 vs 宿主→SDK 四态 `ControlResult`、统一 `Ledger` 按 `(run_id, cmd_id)` 隔离与业务指纹、按 `(run_id, sender, target)` 独立 `cmd_seq`、禁盲重试与 IPC 断连抛 `ConnectionError` |
+  | T12 | [M0](../specs/M0-contracts.md) §03、§7.3，[M2](../specs/M2-agent.md) §3.4、§04、§6.1，[M3](../specs/M3-sdk.md) §06，D04，`docs/phase-0-audit.md` T12 | 方案 B：`DeviceAdapter` 原生直供 `control.basic`（不含 `goto_enu`）；解耦 `basic_motion` 插件避免双提供者冲突；L1 `on_stream` 优先路由；完整 `PrimitiveContext`、`300 ms` 启动限时、后台异常切 `HOLDING`、旧令牌零输出 |
+  | T13 | [M0](../specs/M0-contracts.md) §5.5、§7.2，[M3](../specs/M3-sdk.md) §05，[M4](../specs/M4-communication.md) A.3，D03、D04，`docs/phase-0-audit.md` T13 | 基础动作（含 `takeoff`/`land` 结合 `flight_health.flight_phase` 与高度容差）及原语异步完成监测；Agent→端侧 SDK 与 Agent→Ground→地面 SDK 双回传通道；抢占发 `CANCELLED`；终态不可逆、允许先于等待与重复去重 |
+  | T14 | [M3](../specs/M3-sdk.md) §03、§4.1、§5.3，[M4](../specs/M4-communication.md) A.5，D08，`docs/phase-0-audit.md` T14 | 本机 IPC 统一 `event.push`（复用 `SystemEvent`）；`CAPABILITY_LOST` 逐客户端捕获 `ConnectionClosed` 且必调 `on_lost`；`PARTICIPANT_STATE_CHANGED` 实时推送且仅唤醒目标机等待者；SDK 有界事件队列、`sdk.sleep()`、`SIGTERM` vs IPC 意外断开区分 |
+  | T15 | [M3](../specs/M3-sdk.md) §4.2、§05（含 §5.3 真值表），D03，`docs/phase-0-audit.md` T15 | `sdk.control.{call,wait_done,resume,stream}` 与 `sdk.uav(target=None)` 薄封装；`WaitResult` 6 种 `wait_reason` + `ConnectionError`；并发等待共享不互相取消；256 条 LRU 终态淘汰与迟到 `RUNNING` 防复活 |
 
 - **目标与完成判据**：
-  1. **`T07` 停止与清理（M0 §06、M1 §4.2、M2 §5.1、D07）**：
-     - **区分停止请求、终态与逐机清理**：`RunScheduler.stop()` 进入 `STOPPING` 后立即关闭协同 `Router`、取消未完成启动、下发撤权停止（`reconcile`）并执行地面进程限时回收（`2 s SIGTERM + 1 s SIGKILL`，`LOST` 节点不超过 `3 s`），回收结束再转终态 `STOPPED` 并释放 `5001` 锁；尚未确认清理完毕的端侧设备继续保留 `RECONCILING` 标记（排除于新任务预检，不阻断已完成清理的其他设备）。（注：暂不改 REST `POST /api/runs/{run_id}/stop` 的同步等待/返回结构，留待 T22）。
-     - **2/5/15 s 与 `has_data_gap` 锁存对齐**：仅当节点静默超时标 `LOST`（`silent_duration_ms > 5000`）时单向永久锁存 `participant.has_data_gap = run.has_data_gap = True`（2–5 s 短断联恢复不得提前误标 `has_data_gap`）；全机 `LOST >= 15.0 s` 触发 P3 `FAILED`；核对 P1–P6 优先级（含 `evaluate_run_status` 与 `monitor`）。
-     - **重连/冷启动与多服务安全恢复**：替换连接或 Agent 重启（`hello`）时清理旧的 `installed_packages` / `service_instances` 缓存，只按本次握手 `installed_packages` 按 `(package_id, version)` 核验摘要（缺失或不一致拒绝恢复）；同机多服务按 `(agent_id, run_id)` 独立恢复且不互相覆盖；迟到 `READY`/`ACTIVATED` 继续补发幂等 `run.stop`；核验 `ended_runs` 128 条重放边界。
-     - **顺手补齐 Batch 03 隔离项**：`packages/swarm_comm/client.py` 推端侧 `run.activated` 时捕获 `ConnectionClosed`，避免子进程瞬间崩溃连带打断地空控制连接。
-  2. **`T08` Adapter 契约（M2 §6.1–6.2、D04）**：
-     - `apps/swarm_agent/adapters/base.py` 新增 `ExecResult(accepted: bool, error_code: int | None = None, message: str = "")`；`DeviceAdapter` 补齐 `in_safe_hold: bool`、`device_profile: DeviceInfo | None`、`release_control() -> None`，将 `execute(action, params, motion_token)` 返回值升级为 `ExecResult`。
-     - `SimAdapter` 完整实现上述属性与方法（支持独立控制 `flight_mode` 与 `in_safe_hold` 以验证不同飞控模式名下的保护态确认/未确认/拒执；`release_control()` 清零输出并退出自主控制态；`execute()` 失败返回含真实 `error_code` 和 `message` 的 `ExecResult`）。
-     - `MotionArbitrator` 与 `BasicMotion` 同步适配：`execute()` 透传 `ExecResult` 的 `error_code` 与 `message` 到 `Ack`（兼容旧原语返回 `bool`）；**动作抢占仅调用 `adapter.cancel_motion()`（不调用 `release_control()`）**；**任务结束、撤权（`revoked`）、脱离（`detach`）与急停才调用 `adapter.release_control()`**；`hold()` 与 `resume()` 统一改为检查平台无关的 `adapter.in_safe_hold`，严禁硬编码 `flight_mode == "HOLD"`。
-  3. **`T09` 保护与异常退出（M0 §6.3、M2 §3.1–3.5 & §5.2、D05）**：
-     - **主任务异常退出主动保护**：`AgentDaemon.exited()` 在主任务子进程异常退出（`code != 0` 或非预期退出）时，先递增作废 `motion_token`、若设备在空且受控则主动请求保护（不得先 `schedule.remove()` 把状态清成 `IDLE` 导致 `hold()` 直接早退），再完成撤权/脱离清理；常驻 `service` 崩溃仅清能力缓存与广播 `CAPABILITY_LOST`，绝不干扰主任务。
-     - **`control_state` 唯一权威归 `MotionArbitrator`（D05）**：移除 `packages/swarm_comm/client.py` `sync()` 中用 `holding_epoch` 直接覆写 `control_state="HOLDING"` 的越权逻辑（仅在未接入仲裁器的旧 M4 实验模式保持兼容时也严禁覆写 `DETACHED`），接入仲裁器的 `AgentDaemon` 仅将流过期事实交给仲裁器决策。
-     - **看门狗全条件与 `HOLD` 三态分离**：明确分离 `SENT → ACCEPTED → CONFIRMED`（轮询 `adapter.in_safe_hold`，超时 1 s 未确认或拒执 → 停止自主输出、调 `release_control()`、置 `DETACHED`、报 `CRITICAL`）；覆盖地空断联 `> 2.0 s`、流式断流 `> 500 ms` / 新鲜度失效、**Agent 在线但设备断连 `> 1.5 s`（须置 `DETACHED` 并调 `release_control()`）**、飞手接管（`rc_override`/`takeover_seen`）、保护态掉锁（`not armed`）；显式 `resume` 严格核验 M2 §3.5 全部前置条件（`HOLDING`、`device_connected`、`not rc_override`、`not takeover_seen`、`armed`、`in_safe_hold`、`not link_lost`、`(run_id, context_epoch)` 匹配）。
-  4. **`T10` 急停时序与结果记录（M1 §05、M2 §3.2–3.3、M4 A.3）**：
-     - 保留 P0 优先队列、异步等待前后的二次校验（`EmergencyGate` 校验 `link_session_id`、`expected_boot_id`、`context_epoch`、`scope`/`target_run_id`、`emergency_seq`、`ttl_ms`），确认过期连接或旧任务急停绝不影响新任务。
-     - 核对急停在 **启动中（`STARTING`）、运行中（`RUNNING`）、收尾中（`STOPPING`）** 与 **`TASK` / `DEVICE`** 两种范围下的行为，验证 **受理（`ACCEPTED`）、拒绝（`REJECTED`）、未发（`NOT_SENT`）、已发未知（`TIMEOUT_UNKNOWN`，严禁自动重试且本机须立即撤权+`release_control()`+置 `DETACHED`+报 `CRITICAL`）** 四种结果。
-     - 分别记录急停相关的**失败/急停判定耗时、单机授权撤销耗时、进程退出回收耗时**（写入结构化事件或调度指标，可供测试与观测核验）。
+  1. **`T11` 四态交付与统一幂等（D03、D06）**：
+     - **`Ledger` 统一隔离与业务指纹（`packages/swarm_comm/rpc.py`）**：幂等键改为 `(cmd.run_id, cmd.cmd_id)`（按 `run_id` 隔离，禁止跨 Run 串扰）；业务等价指纹仅覆盖 `(cmd.run_id, cmd.capability, cmd.action, cmd.params)`（排除 `timestamp_ms`、`cmd_seq`、`ttl_ms`、`context_epoch`），同键同指纹幂等复用结果、同键异载荷拒 `1001`。
+     - **独立 `cmd_seq` 与本机 IPC 接入 `Ledger`**：`GroundLink.command` 按 `(run.run_id, "ground", name)` 独立管理递增 `cmd_seq`（不再挂在 `NodeSession` 跨任务累加）；`AgentDaemon.control` 本机 IPC 离散控制统一经过与地空控制共享的 `self.client.ledger`（享统一幂等、水位与 TTL 校验），并按 `(msg.run_id, self.config.agent_id, self.config.agent_id)` 独立维护本机 `cmd_seq`（调用方若重复带同一 `cmd_id` 重试不自增冲突）。
+     - **四态 `ControlResult` 透传**：地空 `control.ack` 仍保持两态（`ACCEPTED | REJECTED`）；宿主向 SDK 返回 `ControlResult(outcome, cmd_id, error_code=None, reason=None, message="")` 四态（`ACCEPTED / REJECTED / NOT_SENT / TIMEOUT_UNKNOWN`）。修复 `GroundDaemon.control` 对 `TIMEOUT_UNKNOWN` 静默 `return` 和缺 ACK 伪造 `REJECTED 2001` 的缺陷；非法控制载荷独立返 `REJECTED (1001)` 不断链；本机 IPC 断开时 SDK 抛 `ConnectionError`，严禁自动换 ID 重发。
+  2. **`T12` 基础动作与原语（方案 B，D04）**：
+     - **原生直供 `control.basic`**：`SimAdapter.hardware_capabilities` 直接包含 `"control.basic"`，动作严格限定 `arm / disarm / takeoff / land / hold`（**移除 `goto_enu`**，同步与 `resume` 配合）；`MotionArbitrator` 直接受理 `control.basic` 并调用 `adapter.execute()`，不走普通原语插件查找、不允许经 `primitive.activate` 停用或被普通原语重复提供（`aggregate_effective_capabilities` 拦截重复 `control.basic` 冲突）。
+     - **解耦旧 `basic_motion` 插件与同步既有测试**：移除 `AgentDaemon.run()` 默认激活 `pkg.builtin.basic_motion` 的旧代码，解耦 `algo_packages/builtin_primitives/basic_motion` 避免双提供者冲突；同步更新依赖 `basic_motion` / `goto_enu` 的既有单测与集成测试（`test_swarm_agent.py`、`test_agent.py`、`test_ground.py`，改为使用合法非 `control.basic` 原语如 `control.l2_waypoint` 或测试原语验证 `primitive.activate` 与原语托管）。
+     - **L1 流路由与完整 `PrimitiveContext`**：`MotionArbitrator.stream()` 按 `mode` 对应能力（`velocity` → `control.l1_velocity`、`position` → `control.l1_position`、`l0_raw` → `control.l0_attitude`/`control.l0_rate_thrust`）优先调用已激活原语的 `on_stream(frame, motion_token, ctx)`，无插件时直达 `adapter.send_stream(frame)`；实现 M3 §6.1 完整 `PrimitiveContext`（`is_valid`、`get_telemetry`、`spawn`、`finish`、`call_primitive`、`send_stream`、`execute_basic`）；`start()` 限时 `300 ms`；后台托管任务异常自动切 `HOLDING` 报 `PRIMITIVE_FAILED` 并推 `control.status(FAILED)`，被抢占/撤权自动取消并推 `CANCELLED`，旧令牌零输出。
+  3. **`T13` 动作状态回传（`control.status`，D03、D04）**：
+     - **异步完成监测**：Agent 内部在动作被受理后跟踪其生命周期：`arm/disarm/hold` 快速确认后推 `SUCCEEDED / FAILED`；`takeoff/land` 后台结合遥测（优先 `flight_health.flight_phase` 若可用 + 高度/落地容差；`SimAdapter` 可支持非瞬时或可配置耗时以验证“受理≠完成”）监测到达或失败后推终态；长时原语由 `ctx.finish()` 或托管协程退出补推终态；动作被抢占/撤权/急停中断时向原请求方推 `CANCELLED`。
+     - **双回传通道与终态不变式**：打通 ① Agent → 本机端侧 SDK（`LocalHost` 推 `control.status`）与 ② Agent → Ground（地空控制通道 `control.status`）→ `GroundLink.receive` 转发给地面 SDK（按 `run_id`、`sender`、`cmd_id` 关联）；保证终态不可逆（进入 `SUCCEEDED/FAILED/CANCELLED` 后忽略重复或迟到 `RUNNING`）且允许终态早于 `wait_done()` 到达。
+  4. **`T14` 事件与退出（`event.push` + 断连隔离 + 唤醒机制，D08）**：
+     - **统一 `event.push`（复用 `SystemEvent`）**：替换 `LocalHost` 原简化 `event.report`，改为发送完整 `SystemEvent` 结构的 `event.push`；`LocalHost.handle` `finally` 广播 `CAPABILITY_LOST` 时对每个客户端单独捕获 `ConnectionClosed`，保证所有其余在线客户端与 `on_lost` 回调均执行。
+     - **`PARTICIPANT_STATE_CHANGED` 推送**：Ground 在 `RunScheduler.observe()` / `evaluate()`（参与设备状态变为 `LOST`/`DETACHED`/`HOLDING`/`ACTIVE`）时向地面子进程推送 `event.push(code="PARTICIPANT_STATE_CHANGED", detail={"agent_id": ..., "status": ..., "reason": ...})`；Agent 在本机控制态进入 `DETACHED`（或 `HOLDING`/`ACTIVE` 变更）时向端侧子进程推送 `event.push`。
+     - **SDK 事件与优雅退出**：`SwarmSDK` 新增独立有界事件队列 `sdk.events`（收 `event.push`）与 `await sdk.sleep(seconds) -> bool`（到期 `True`，被停唤醒 `False`）；支持 `SIGTERM` / `stop_event` 主动停止立即唤醒全部阻塞等待，并严格区分**主动停止（返回 `SDK_STOPPING` / `sleep -> False`）**与**本机 IPC 意外断开（抛 `ConnectionError`）**；双机场景仅唤醒目标机对应的等待者。
+  5. **`T15` SDK 动作等待与 `sdk.uav` 薄封装（`WaitResult` + 256 LRU，D03）**：
+     - **控制与设备封装**：在 `packages/swarm_sdk/` 提供 `ControlResult`、`WaitResult(cmd_id, status, wait_reason, error_code=None, message="")`（含 `succeeded`、`action_finished` 属性）、`sdk.control.{call, wait_done, resume, stream}` 与 `sdk.uav(target=None).{arm, disarm, takeoff, land, hold, resume}`（不含 L2 航点/返航；同步保留或清晰过渡既有 `send_discrete`/`request_resume`/`send_stream` 供未迁移测试兼容）。
+     - **`wait_done()` 全真值表与 256 LRU**：在 `control.call()` 获 `ACCEPTED` 时预登记跟踪，完整覆盖 `ACTION_TERMINATED`、`WAIT_TIMEOUT`、`DEVICE_LOST`、`DEVICE_DETACHED`（先有终态则返回 `ACTION_TERMINATED`）、`SDK_STOPPING`、`UNKNOWN_CMD_ID` 及 IPC 意外断开抛 `ConnectionError`；并发等待同一 `cmd_id` 共享终态且单个 `WAIT_TIMEOUT` 不取消其他等待者；按 Run 保留最近 **256 条 LRU 终态缓存**，第 257 条淘汰最旧记录后查询旧 `cmd_id` 返回 `status="UNKNOWN", wait_reason="UNKNOWN_CMD_ID"`；迟到 `RUNNING` 对缓存终态或未跟踪 `cmd_id` 一律忽略、绝不复活。
 - **涉及范围**：
-  - `packages/swarm_common/states.py`（如 P1–P6 需微调）
-  - `packages/swarm_comm/{client.py, recovery.py, schedule.py, traffic.py}`
-  - `apps/swarm_agent/adapters/{base.py, sim.py}`
-  - `apps/swarm_agent/{arbitrator.py, daemon.py}`
-  - `apps/swarm_ground/{scheduler.py, link.py}`
-  - `algo_packages/builtin_primitives/basic_motion/agent/main.py`（仅最小适配 `ExecResult`）
-  - `tests/unit/*`、`tests/integration/{test_agent.py, test_ground.py}`
+  - `packages/swarm_comm/{rpc.py, local.py, client.py}`
+  - `packages/swarm_sdk/{__init__.py, ctx.py, ...}`（按需新增精简模块如 `control.py` 保持低耦合可读）
+  - `apps/swarm_agent/{adapters/sim.py, arbitrator.py, daemon.py, packages.py}`
+  - `apps/swarm_ground/{daemon.py, link.py, scheduler.py}`
+  - `algo_packages/builtin_primitives/*`（解耦 `basic_motion` 对 `control.basic` 的插件提供，按需提供合法测试/L2 原语）
+  - `tests/unit/*`、`tests/integration/*`
 - **明确不做 / 禁止项**：
-  - 不做 `T11`（本机 IPC 接入 `Ledger` 幂等与指纹）、不做 `T12`（方案 B 改 `control.basic` 为非插件直供）、不做 `T13`（`control.status` 异步完成监测）、不做 `T14`（`event.push`）、不做 `T20–T24`（REST 201 异步返回或错误码重写）；
+  - 不做 `T16–T19`（`sdk.comm` 可靠广播/四态、`sdk.capability` `latest/wait`、`SWARM_ENU` 拒执 `1003`、`get_telemetry_all`、`business_success=None` 默认值修改留待下批）、不做 `T20–T24`（REST API 重写与 `/ws/ui`）、不做 `T25–T26`（6 套标准模板）；
   - 不改 `web_ui`、`docs/m4_experiments/`、`environment.yml`，不新增第三方依赖；
   - 不弱化 `extra="forbid", strict=True`，不改 M4 核心传输机制（D08）。
 - **测试场景**：
-  - `T07`：`STOPPING` 期间 5001 锁有效、回收完成后切 `STOPPED`；单机慢退出仍挂 `RECONCILING` 但已清设备可启新任务；2–5 s 短断联不锁存 `has_data_gap`，>5 s `LOST` 永久锁存，全机 `LOST >= 15 s` 触发 P3 `FAILED`；128 条 `ended_runs` 重放拦截；重启/换连接清旧缓存、同机多服务按同次握手摘要独立恢复、摘要缺失或篡改拒恢复；端侧子进程推送 `run.activated` 时崩溃不打断地空控制连接。
-  - `T08`：`SimAdapter` 返回 `ExecResult` 含拒执原因并透传到 `Ack`；自定义非 `"HOLD"` 模式名但 `in_safe_hold=True` 确认保护、拒执与 `in_safe_hold=False` 超时转 `DETACHED`；动作抢占只调 `cancel_motion()` 不调 `release_control()`，结束/撤权/脱离调 `release_control()`。
-  - `T09`：在空主任务子进程崩溃主动保护（非直接 `IDLE`）；`DETACHED` 绝不被通信层 `holding_epoch` 覆写；服务崩溃不影响主任务；地空断联 2 s、流断流 500 ms、设备断连 1.5 s、飞手接管、掉锁、保护拒执与超时转 `DETACHED+CRITICAL`；`resume` 满足/缺任一前置条件的正反例。
-  - `T10`：启动中/运行中/收尾中 + `TASK`/`DEVICE` 急停；过期连接/旧任务急停不影响新任务；`ACCEPTED`/`REJECTED`/`NOT_SENT`/`TIMEOUT_UNKNOWN` 四态（超时不重发且本机撤权+`DETACHED`+`CRITICAL`）；判定、撤权、进程退出三项耗时记录断言。
+  - `T11`：跨 Run 同 `cmd_id` 不串扰；同 Run 同 `cmd_id` 不同 `timestamp_ms`/`cmd_seq` 幂等复用、异 `params` 拒 `1001`；按 `(run_id, sender, target)` 独立 `cmd_seq`；本机 IPC 经 `Ledger` 校验幂等与 TTL；写前断线 `NOT_SENT`、发送后超时 `TIMEOUT_UNKNOWN`（禁换 ID 重试）、明确 `REJECTED`、`ACCEPTED` 四态从 Ground/Agent 宿主完整透传至 SDK；IPC 断开抛 `ConnectionError`。
+  - `T12`：`control.basic` 原生直供且不可停用、`goto_enu` 不在 `control.basic`、尝试以普通原语重复提供 `control.basic` 被拒；L1 `on_stream` 优先于直通 Adapter；`PrimitiveContext` 的 `is_valid`/`get_telemetry`/`spawn`/`finish`/`call_primitive`/`send_stream`/`execute_basic`、300 ms 启动超时、后台异常切 `HOLDING` + `PRIMITIVE_FAILED` + `control.status(FAILED)`、抢占取消旧令牌零输出。
+  - `T13`：基础动作（含延迟完成 `takeoff`/`land` 证明受理≠完成）与原语在端侧 SDK 与地面 SDK 两条通道收到 `control.status`；抢占推送 `CANCELLED`；终态先于 `wait_done()` 到达、重复终态与迟到 `RUNNING` 不覆盖终态。
+  - `T14`：`event.push` 完整 `SystemEvent` 校验；单客户端断连时其余在线客户端仍收到 `CAPABILITY_LOST` 且 `on_lost` 被调用；双机场景仅目标机 `LOST`/`DETACHED` 唤醒对应 `wait_done()`；`sdk.sleep()` 与 `SIGTERM`/主动停止返回 `False`/`SDK_STOPPING`，IPC 意外断开抛 `ConnectionError`。
+  - `T15`：`sdk.uav()` 六动作与 `sdk.control.{call,wait_done,resume,stream}`；`WaitResult` 全 6 种 `wait_reason` 正反例（含先收终态再 `DETACHED` 返回 `ACTION_TERMINATED`）；并发等待共享结果且单方超时不影响他人；256 条 LRU 第 257 条淘汰返回 `UNKNOWN_CMD_ID` 且迟到 `RUNNING` 不复活。
 - **必跑验收命令**：
   ```bash
   PYTHONPATH=packages:apps:. conda run -n swarmos python -m pytest -p no:cacheprovider -q tests/unit tests/integration
