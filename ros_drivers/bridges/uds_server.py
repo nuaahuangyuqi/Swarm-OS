@@ -1,9 +1,12 @@
 """ROS 侧共享的单客户端 UDS 服务。兼容 Noetic 的 Python 3.8。"""
 import asyncio
+import fcntl
 import json
 import logging
 import math
 import os
+import socket
+import stat
 import time
 
 VEHICLE_FIELDS = (
@@ -66,26 +69,55 @@ def valid_velocity(frame):
 
 class BridgeServer:
     def __init__(self, path, snapshot, command, velocity):
-        self.path = path
+        self.path = os.fspath(path)
         self.snapshot = snapshot
         self.command = command
         self.velocity = velocity
         self.client = None
 
     async def __aenter__(self):
-        self.server = await asyncio.start_unix_server(self._accept, self.path, start_serving=False)
-        os.chmod(self.path, 0o600)
-        await self.server.start_serving()
+        # 全程持锁，第二个 Bridge 不会用探测连接挤掉正在工作的 Agent。
+        self.lock = open(self.path + ".lock", "a")
+        listener = socket.socket(socket.AF_UNIX)
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if os.path.lexists(self.path):
+                old = os.lstat(self.path)
+                if not stat.S_ISSOCK(old.st_mode):
+                    raise FileExistsError(self.path)
+                with socket.socket(socket.AF_UNIX) as probe:
+                    probe.setblocking(False)
+                    try:
+                        probe.connect(self.path)
+                    except ConnectionRefusedError:
+                        if not os.path.samestat(old, os.lstat(self.path)):
+                            raise FileExistsError(self.path)
+                        os.unlink(self.path)
+                    else:
+                        raise FileExistsError(self.path)
+            # 直接绑定，避免 asyncio 按路径启动时自动删除已有 socket。
+            listener.bind(self.path)
+            self.bound = os.lstat(self.path)
+            os.chmod(self.path, 0o600)
+            listener.setblocking(False)
+            self.server = await asyncio.start_unix_server(self._accept, sock=listener)
+        except BaseException:
+            listener.close()
+            self.lock.close()
+            raise
         return self
 
     async def __aexit__(self, *exc):
-        self.server.close()
-        if self.client:
-            self.client.cancel()
-            await asyncio.gather(self.client, return_exceptions=True)
-        await self.server.wait_closed()
-        if os.path.exists(self.path):
-            os.unlink(self.path)
+        try:
+            self.server.close()
+            if self.client:
+                self.client.cancel()
+                await asyncio.gather(self.client, return_exceptions=True)
+            await self.server.wait_closed()
+            if os.path.lexists(self.path) and os.path.samestat(self.bound, os.lstat(self.path)):
+                os.unlink(self.path)
+        finally:
+            self.lock.close()
 
     @staticmethod
     async def _send(writer, frame):

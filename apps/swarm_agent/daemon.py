@@ -38,6 +38,8 @@ class AgentDaemon:
                                   self.adapter.hardware_capabilities)
         self.schedule = Schedule()
         self.motion = MotionArbitrator(self.schedule, self.adapter, self.store, self.event)
+        if isinstance(adapter, Px4BridgeAdapter):
+            adapter.on_fault = self._adapter_fault
         self.schedule.on_revoke = self.motion.revoked
         self.results = PendingResults(config.agent_id)
         self.uplink = Uplink()
@@ -99,6 +101,14 @@ class AgentDaemon:
             if run not in self.schedule.configs:
                 self.schedule.mark_ended(run)
         return await self.motion.emergency(request)
+
+    def _adapter_fault(self, reason):
+        if self.active:
+            self.motion.detach(reason)
+            return
+        # 空闲时只报事件，也不覆盖此前撤权留下的 DETACHED。
+        link_fault = reason in ("BRIDGE_DISCONNECTED", "ROS_STATE_STALE", "PX4_DISCONNECTED")
+        self.event(reason, "WARN" if link_fault else "CRITICAL")
 
     def event(self, code, severity, run=None, detail=None):
         if self.channel and not self.channel.closed:
@@ -244,8 +254,8 @@ class AgentDaemon:
                 return reject(1001)
             if main and self.active:
                 return reject(5001)
-            if main and (not self.adapter.device_connected or self.adapter.rc_override):
-                return reject(2004 if self.adapter.rc_override else 2002)
+            if main and (not self.adapter.device_connected or self.motion.safety_fault):
+                return reject(2004 if self.motion.safety_fault else 2002)
             if role:
                 error = self.store.check(cfg, self.snapshot().effective_capabilities)
                 if error:
@@ -261,7 +271,7 @@ class AgentDaemon:
 
         def cancelled():
             return (role and run not in self.local.ready) or (main and (
-                not self.adapter.device_connected or self.adapter.rc_override or self.adapter.takeover_seen))
+                not self.adapter.device_connected or self.motion.safety_fault or self.adapter.takeover_seen))
 
         new = run not in self.schedule.configs
         try:

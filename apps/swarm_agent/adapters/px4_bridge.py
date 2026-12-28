@@ -48,7 +48,7 @@ class GPS(Wire):
 
 class Battery(Wire):
     valid: bool
-    percentage: float = Field(ge=0, le=100)
+    percentage: float = Field(allow_inf_nan=False)
 
 
 class StateFrame(Wire):
@@ -75,11 +75,19 @@ def encode(frame):
 
 class Px4BridgeAdapter:
     hardware_capabilities = ["telemetry.pose", "control.basic", "control.l1_velocity"]
-    rc_override = False  # 当前驱动没有独立接管信号，不能据此判断接管安全。
-    takeover_seen = False
+    MANUAL_MODES = {"MANUAL", "ALTCTL", "POSCTL", "STABILIZED", "ACRO", "RATTITUDE"}
 
     def __init__(self, offset, config, *, device_id, agent_id, source_type):
         self.offset = offset
+        if offset and not all(map(math.isfinite, offset.model_dump().values())):
+            raise ValueError("坐标偏置必须有限")
+        self.calibrated = config.get("common_height_calibrated") is True
+        self.jump_limit = config.get("position_jump_m", 5.0)
+        self.confirm_timeout = config.get("offboard_confirm_timeout_s", 1.0)
+        if not 0 < self.confirm_timeout <= 1.0:
+            raise ValueError("Offboard 遥测确认时间须在 (0, 1] 秒内")
+        self.stable_s = config.get("stable_airborne_s", 0.5)
+        self.stable_vz = config.get("stable_max_vz_mps", 0.35)
         self.socket = config.get("bridge_socket", f"/run/swarm/px4_bridge_{device_id}.sock")
         self.state_timeout = config.get("state_timeout_ms", 1500) / 1000
         self.cmd_timeout = config.get("cmd_timeout_s", 5.0)
@@ -87,7 +95,8 @@ class Px4BridgeAdapter:
         self.max_vertical = config.get("max_vertical_speed_mps", 1.0)
         self.max_yaw = config.get("max_yaw_rate_radps", 1.0)
         self.alt_range = config.get("takeoff_alt_range_m", [0.5, 10.0])
-        limits = (self.max_speed, self.max_vertical, self.max_yaw, self.cmd_timeout, self.state_timeout)
+        limits = (self.max_speed, self.max_vertical, self.max_yaw, self.cmd_timeout,
+                  self.state_timeout, self.jump_limit, self.stable_s, self.stable_vz)
         if not all(math.isfinite(n) and n > 0 for n in limits) or self.state_timeout > 1.5:
             raise ValueError("速度和超时须为有限正数，状态超时不得超过 1500 ms")
         if len(self.alt_range) != 2 or not 0.5 <= self.alt_range[0] <= self.alt_range[1] <= 20:
@@ -98,15 +107,54 @@ class Px4BridgeAdapter:
         self.session_gen = 0
         self._task = self._writer = self._state = None
         self._pending = {}
-        self._last_state = 0.0
-        self._streaming = False
+        self._source_seq = self._updated_ms = 0
+        self._expiry = self._stable_since = self._fault = None
+        self._streaming = self.takeover_seen = self.control_lost = self.position_fault = False
+        self.offboard_state = "OFFBOARD_IDLE"
+        self.offboard_gen = 0
+        self._offboard_confirmed = False
+        self._confirm_timer = None
+        self.on_fault = None
+
+    @property
+    def dyaw(self):
+        return self.offset.dyaw_rad if self.offset else 0
+
+    def _link_fault(self):
+        if self._writer is None or self._writer.is_closing():
+            return "BRIDGE_DISCONNECTED"
+        state = self._state
+        if (not state or not state.ros_state_fresh
+                or time.monotonic() - state.ts_mono_ms / 1000 > self.state_timeout):
+            return "ROS_STATE_STALE"
+        if not state.px4_connected or not state.vehicle_state.connected:
+            return "PX4_DISCONNECTED"
 
     @property
     def device_connected(self):
-        state = self._state
-        return (self._writer is not None and not self._writer.is_closing() and state is not None
-                and state.ros_state_fresh and state.px4_connected and state.vehicle_state.connected
-                and time.monotonic() - self._last_state <= self.state_timeout)
+        return self._link_fault() is None
+
+    @property
+    def rc_override(self):
+        return self.flight_mode in self.MANUAL_MODES
+
+    @property
+    def failsafe(self):
+        if self._state and self._state.vehicle_state.failsafe_known:
+            return self._state.vehicle_state.failsafe
+
+    @property
+    def safety_fault(self):
+        if self.rc_override:
+            return "RC_OVERRIDE"
+        if self.failsafe:
+            return "FAILSAFE"
+        if self.control_lost:
+            return "CONTROL_LOST"
+        if self.position_fault:
+            return "POSITION_FAULT"
+        if self.takeover_seen:
+            return "RC_OVERRIDE"
 
     @property
     def armed(self):
@@ -137,15 +185,32 @@ class Px4BridgeAdapter:
                 pass
             self._task = None
 
+    def _set_fault(self, reason):
+        if reason == self._fault:
+            return
+        self._fault = reason
+        if not reason:
+            return
+        self._stable_since = None
+        self.release_control()
+        for future in self._pending.values():
+            if not future.done():
+                future.set_exception(ConnectionError(reason))
+        self._pending.clear()
+        logging.warning("PX4 %s", reason)
+        if self.on_fault:
+            self.on_fault(reason)
+
+    def _expire(self):
+        self._set_fault(self._link_fault() or self.safety_fault)
+
     def _reset(self):
+        if self._expiry:
+            self._expiry.cancel()
         if self._writer:
             self._writer.close()
         self._writer = self._state = None
-        self._streaming = False
-        for future in self._pending.values():
-            if not future.done():
-                future.set_exception(ConnectionError("BRIDGE_DISCONNECTED"))
-        self._pending.clear()
+        self._set_fault("BRIDGE_DISCONNECTED")
 
     async def _run(self):
         delay = 0.5
@@ -153,6 +218,8 @@ class Px4BridgeAdapter:
             try:
                 reader, self._writer = await asyncio.open_unix_connection(self.socket)
                 self.session_gen += 1
+                self._source_seq = self._updated_ms = 0
+                self._expiry = asyncio.get_running_loop().call_later(self.state_timeout, self._expire)
                 delay = 0.5
                 while raw := await reader.readline():
                     try:
@@ -187,8 +254,62 @@ class Px4BridgeAdapter:
         now = time.monotonic()
         if state.ts_mono_ms > int(now * 1000):
             raise ValueError("状态时间超前")
+        previous = self._state
+        if previous and state.ts_mono_ms == previous.ts_mono_ms:
+            # 重发只能使链路失效，不能替换样本、续期或解除保护。
+            if not state.ros_state_fresh:
+                previous.ros_state_fresh = False
+            if not state.px4_connected or not state.vehicle_state.connected:
+                previous.px4_connected = False
+            self._expire()
+            return
+        # 事件循环滞后时，新帧可能先于超时回调到达，仍需撤销旧授权。
+        if previous and now - previous.ts_mono_ms / 1000 > self.state_timeout:
+            self._expire()
         self._state = state
-        self._last_state = state.ts_mono_ms / 1000
+        self._source_seq += 1
+        self._updated_ms = time.time_ns() // 1_000_000
+        self._expiry.cancel()
+        stamp = state.ts_mono_ms / 1000
+        self._expiry = asyncio.get_running_loop().call_later(
+            stamp + self.state_timeout - now, self._set_fault, "ROS_STATE_STALE")
+        if not self.device_connected:
+            self._expire()
+            return
+        self._update_safety(previous)
+
+    def _update_safety(self, previous):
+        state = self._state
+        v, odom = state.vehicle_state, state.odom
+        self.takeover_seen |= self.rc_override
+        if self.offboard_state != "OFFBOARD_IDLE":
+            # 遥测与服务回执可乱序。仅首次确认前允许模式滞后。
+            in_mode = v.offboard and self.flight_mode == "OFFBOARD"
+            if in_mode:
+                self._offboard_confirmed = True
+                self._cancel_confirmation()
+            lost_mode = self._offboard_confirmed and not in_mode
+            if (lost_mode or not v.armed or not v.in_air) and not self.rc_override and not self.failsafe:
+                self.control_lost = True
+        if previous and self._fault is None:
+            old = previous.vehicle_state
+            lost = old.health_known and old.local_position_ok and v.health_known and not v.local_position_ok
+            jumped = (previous.odom.valid and odom.valid
+                      and math.dist(previous.odom.pos_enu, odom.pos_enu) > self.jump_limit)
+            if lost or jumped or (self.offboard_state != "OFFBOARD_IDLE" and not odom.valid):
+                self.position_fault = True
+        self._set_fault(self.safety_fault)
+        if (self.safety_fault or not v.armed or not v.in_air or not odom.valid
+                or v.flight_phase in ("ground", "taking_off", "landing")
+                or (v.health_known and not v.local_position_ok) or abs(odom.vel_enu[2]) > self.stable_vz):
+            self._stable_since = None
+        elif self._stable_since is None:
+            self._stable_since = state.ts_mono_ms
+
+    @staticmethod
+    def _rotate(x, y, angle):
+        c, s = math.cos(angle), math.sin(angle)
+        return c*x - s*y, s*x + c*y
 
     def sample(self, session: str, seq: int) -> Sample:
         state = self._state
@@ -201,22 +322,34 @@ class Px4BridgeAdapter:
             if vehicle.health_known:
                 for name in ("armable", "local_position_ok", "global_position_ok", "home_position_ok"):
                     setattr(health, name, getattr(vehicle, name))
-            if state.odom.valid and not (self.offset and (self.offset.dx_m or self.offset.dy_m or self.offset.dyaw_rad)):
+            if state.odom.valid:
                 x, y, z = state.odom.pos_enu
                 vx, vy, vz = state.odom.vel_enu
+                x, y = self._rotate(x, y, self.dyaw)
+                vx, vy = self._rotate(vx, vy, self.dyaw)
                 if self.offset:
-                    z_up = z + self.offset.dz_m
-                pose = dict(x_e_m=x, y_n_m=y, z_up_m=z_up, z_rel_m=vehicle.relative_altitude_m, yaw_rad=None)
+                    x += self.offset.dx_m
+                    y += self.offset.dy_m
+                    if self.calibrated:
+                        z_up = z + self.offset.dz_m
+                w, qx, qy, qz = state.odom.quat_wxyz
+                yaw = math.atan2(2*(w*qz + qx*qy), 1 - 2*(qy*qy + qz*qz))
+                pose = dict(x_e_m=x, y_n_m=y, z_up_m=z_up, z_rel_m=vehicle.relative_altitude_m,
+                            yaw_rad=math.remainder(yaw + self.dyaw, math.tau))
                 vel = dict(vx_e_mps=vx, vy_n_mps=vy, vz_u_mps=vz)
         gps = state.gps if state and state.gps.valid else None
-        return Sample(session_id=f"{session}-{self.session_gen}", sample_seq=seq,
+        if gps and (abs(gps.lat_deg) > 90 or abs(gps.lon_deg) > 180):
+            gps = None
+        # Sample 序号从 1 开始，首帧前的占位数据使用独立会话。
+        session_id = f"{session}-{self.session_gen}" if self._source_seq else f"{session}-waiting"
+        return Sample(session_id=session_id, sample_seq=self._source_seq or 1,
                       lat_deg=gps.lat_deg if gps else None, lon_deg=gps.lon_deg if gps else None,
                       alt_amsl_m=gps.alt_amsl_m if gps else None, z_up_m=z_up,
                       rel_alt_m=vehicle.relative_altitude_m if vehicle else 0.0, enu_pose=pose, enu_vel=vel,
                       armed=self.armed, in_air=self.in_air, flight_mode=self.flight_mode,
                       flight_health=health, rc_override=self.rc_override,
-                      battery_percent=state.battery.percentage if state and state.battery.valid else None,
-                      updated_at_ms=time.time_ns() // 1_000_000)
+                      battery_percent=min(100, max(0, state.battery.percentage)) if state and state.battery.valid else None,
+                      updated_at_ms=self._updated_ms)
 
     async def _command(self, action, params):
         if not self.device_connected:
@@ -233,14 +366,21 @@ class Px4BridgeAdapter:
             self._pending.pop(key, None)
 
     async def execute(self, action: str, params: dict, motion_token: int) -> ExecResult:
-        if action not in ("arm", "disarm", "takeoff", "land", "hold", "offboard_start", "offboard_stop"):
+        if action not in ("arm", "disarm", "takeoff", "land", "hold"):
             return ExecResult(False, 1001, "未知动作")
         if not self.device_connected:
             return ExecResult(False, 2002, "设备未连接")
-        if action == "disarm" and self.in_air:
+        v = self._state.vehicle_state
+        if self.safety_fault:
+            return ExecResult(False, 2004, self.safety_fault)
+        if action == "arm" and not (v.health_known and v.armable):
+            return ExecResult(False, 2003, "解锁健康检查未通过")
+        if action == "disarm" and (self.in_air or not v.landed):
             return ExecResult(False, 2003, "空中禁止上锁")
         if action == "takeoff" and not self.armed:
             return ExecResult(False, 2003, "设备未解锁")
+        if action in ("hold", "land"):
+            self._leave_offboard()
         payload = {}
         if action == "takeoff":
             height = params.get("alt_rel_m", params.get("altitude_rel_m", params.get("altitude_m", 2)))
@@ -254,6 +394,9 @@ class Px4BridgeAdapter:
         return ExecResult(ack.accepted, None if ack.accepted else 2003, ack.message)
 
     async def _emergency(self, action):
+        if self.takeover_seen or self.rc_override or self.failsafe:
+            return False
+        self._leave_offboard()
         try:
             return (await self._command(action, {})).accepted
         except OSError as exc:
@@ -266,9 +409,50 @@ class Px4BridgeAdapter:
     async def emergency_land(self):
         return await self._emergency("land")
 
+    async def _enter(self, session, generation):
+        def current():
+            return (session == self.session_gen and generation == self.offboard_gen
+                    and self.offboard_state == "OFFBOARD_ENTERING")
+
+        if not current():
+            return
+        try:
+            ack = await self._command("offboard_start", {})
+            reason = None if ack.accepted else "OFFBOARD_REJECTED"
+        except (TimeoutError, OSError):
+            reason = "OFFBOARD_TIMEOUT"
+        if not current():
+            return
+        if not self.device_connected:
+            self._expire()
+        elif reason:
+            self._set_fault(reason)
+        else:
+            self.offboard_state = "OFFBOARD_ACTIVE"
+            if not self._offboard_confirmed:
+                self._confirm_timer = asyncio.get_running_loop().call_later(
+                    self.confirm_timeout, self._confirmation_timeout)
+
+    def _confirmation_timeout(self):
+        if not self.device_connected:
+            self._expire()
+            return
+        self.control_lost = True
+        self._set_fault("CONTROL_LOST")
+
+    def _cancel_confirmation(self):
+        if self._confirm_timer:
+            self._confirm_timer.cancel()
+            self._confirm_timer = None
+
     def send_stream(self, frame: Stream) -> bool:
         if not self.device_connected or not self.armed or not self.in_air or frame.mode != "velocity":
             return False
+        if self.safety_fault or not self._state.odom.valid:
+            return False
+        if self.offboard_state == "OFFBOARD_IDLE":
+            if self._stable_since is None or self._state.ts_mono_ms - self._stable_since < self.stable_s * 1000:
+                return False
         body = frame.frame == "BODY_FLU"
         keys = ("vx_f_mps", "vy_l_mps", "vz_u_mps") if body else ("vx_e_mps", "vy_n_mps", "vz_u_mps")
         p = frame.payload
@@ -278,11 +462,13 @@ class Px4BridgeAdapter:
         yaw = p.get("yaw_rate_radps", 0)
         if not all(type(n) in (int, float) and abs(n) < 1000 for n in (x, y, z, yaw)):
             return False
-        if not body and self.offset and self.offset.dyaw_rad:
-            # 非零偏航需要 T31 的逆旋转，不能直接当成本地 odom。
-            return False
         if math.hypot(x, y) > self.max_speed or abs(z) > self.max_vertical or abs(yaw) > self.max_yaw:
             return False
+        if not body:
+            x, y = self._rotate(x, y, -self.dyaw)
+        if self.offboard_state == "OFFBOARD_IDLE":
+            self.offboard_state = "OFFBOARD_ENTERING"
+            asyncio.create_task(self._enter(self.session_gen, self.offboard_gen))
         self._writer.write(encode(dict(type="cmd_vel", frame_id="base_link" if body else "odom",
                                        vx=x, vy=y, vz=z, yaw_rate=yaw)))
         self._streaming = True
@@ -293,7 +479,16 @@ class Px4BridgeAdapter:
             self._writer.write(encode(dict(type="cmd_vel", frame_id="base_link", vx=0, vy=0, vz=0, yaw_rate=0)))
         self._streaming = False
 
-    def release_control(self):
+    def _leave_offboard(self):
         self.cancel_motion()
-        if self.device_connected and self._state.vehicle_state.offboard:
+        self._cancel_confirmation()
+        self._offboard_confirmed = False
+        self.offboard_gen += 1
+        self.offboard_state = "OFFBOARD_IDLE"
+
+    def release_control(self):
+        owned = self.offboard_state != "OFFBOARD_IDLE"
+        self._leave_offboard()
+        # 人工或飞控已接管时，不再请求模式切换。
+        if owned and self.device_connected and not (self.takeover_seen or self.failsafe or self.control_lost):
             self._writer.write(encode(dict(type="cmd", req_id=uid("req"), action="offboard_stop", params={})))

@@ -169,6 +169,13 @@ def test_uds_roundtrip(socket_path):
                 assert sample.armed and sample.in_air and sample.battery_percent == 75
                 assert sample.flight_health.failsafe is sample.flight_health.armable is None
                 assert sample.rel_alt_m == 2.5 and adapter.in_safe_hold
+                assert not await adapter.execute("arm", {}, 1)
+                assert not requests
+                telemetry.odom["valid"] = True
+                healthy = vehicle()
+                healthy.health_known = healthy.armable = healthy.local_position_ok = True
+                telemetry.state(healthy)
+                await until(lambda: adapter.sample("s", 3).flight_health.armable)
                 pending = asyncio.create_task(adapter.execute("takeoff", {"alt_rel_m": 2.5}, 1))
                 await until(lambda: requests)
                 assert requests == [("takeoff", {"altitude_m": 2.5})]
@@ -181,7 +188,9 @@ def test_uds_roundtrip(socket_path):
                 assert await adapter.emergency_hold() and await adapter.emergency_land()
                 frame = Stream(context_epoch=1, run_id="r", seq=1, timestamp_ms=0, mode="velocity",
                                frame="BODY_FLU", payload=dict(vx_f_mps=1, vy_l_mps=0, vz_u_mps=0.5))
-                assert adapter.send_stream(frame)
+                await asyncio.sleep(0.51)
+                telemetry.state(healthy)
+                await until(lambda: adapter.send_stream(frame))
                 frame.payload["vx_f_mps"] = 30
                 assert not adapter.send_stream(frame)
                 adapter.cancel_motion()
@@ -219,7 +228,9 @@ def test_timeout_late_ack_and_reconnect(socket_path, monkeypatch):
 
         async def accept():
             reader, writer = await asyncio.wait_for(clients.get(), 3)
-            telemetry.state(vehicle())
+            healthy = vehicle()
+            healthy.health_known = healthy.armable = True
+            telemetry.state(healthy)
             writer.write(b'bad json\n[]\n{"type":"state"}\n' + json.dumps(telemetry.snapshot()).encode() + b'\n')
             await until(lambda: adapter.device_connected)
             return reader, writer
@@ -358,3 +369,466 @@ def test_driver_hold_release_and_disconnect(monkeypatch, version):
     assert not node._offboard.active and events[-1] == "stop"
     node._on_connection(False, "disconnected")
     assert node._snapshot.flight_phase == "" and node._offboard is None
+
+
+def daemon_for(path, *, active=True, **settings):
+    cfg = load_config(ROOT / "configs/agent_px4.example.yaml")
+    cfg.source_type = "sim"
+    cfg.adapter_config.update(bridge_socket=path, **settings)
+    daemon = AgentDaemon(cfg)
+    daemon.client = NS(control=NS(closed=False, send=Mock(), last_seen=time.monotonic(), last_rtt_ms=1))
+    if active:
+        daemon.schedule.active = "r"
+        daemon.schedule.running_since = time.monotonic()
+        daemon.motion.grant()
+    return daemon
+
+
+def reports(daemon, kind="event.report"):
+    return [call.args[1] for call in daemon.channel.send.call_args_list if call.args[0] == kind]
+
+
+def velocity(daemon, **values):
+    payload = dict(vx_mps=1, vy_mps=0, vz_mps=0, yaw_rate_radps=0)
+    payload.update(values)
+    return Stream(context_epoch=daemon.epoch, run_id="r", seq=1, timestamp_ms=0,
+                  mode="velocity", frame="ENU", payload=payload)
+
+
+class FakeDriver:
+    def __init__(self):
+        self.v = vehicle()
+        self.telemetry = Telemetry()
+        self.telemetry.odom.update(valid=True, pos_enu=[1, 2, 3], vel_enu=[1, 0, 0])
+        self.frozen = False
+        self.auto_offboard = True
+        self.calls = []
+        self.velocities = []
+        self.gates = {}
+        self.reject = None
+
+    def snapshot(self):
+        if not self.frozen:
+            self.telemetry.state(self.v)
+        return self.telemetry.snapshot()
+
+    async def command(self, action, params):
+        self.calls.append(action)
+        if action in self.gates:
+            await self.gates[action].wait()
+        if self.reject == action:
+            return False, "denied"
+        if action == "offboard_start" and self.auto_offboard:
+            self.v.flight_mode, self.v.offboard = "OFFBOARD", True
+        if action in ("hold", "land", "offboard_stop"):
+            self.v.flight_mode, self.v.offboard = ("LAND" if action == "land" else "HOLD"), False
+        return True, action
+
+    def server(self, path):
+        return BridgeServer(path, self.snapshot, self.command, self.velocities.append)
+
+
+async def connect(daemon):
+    await daemon.adapter.connect()
+    await until(lambda: daemon.adapter.device_connected)
+
+
+async def enter(daemon):
+    await until(lambda: daemon.motion.stream(velocity(daemon)))
+    await until(lambda: daemon.adapter.offboard_state == "OFFBOARD_ACTIVE")
+    await until(lambda: daemon.adapter.flight_mode == "OFFBOARD")
+
+
+def test_s1_s10_source_and_ground(socket_path):
+    from swarm_comm.realtime import RealtimeStateStore
+    from swarm_comm.server import NodeSession
+    from swarm_common import Sample
+
+    async def scenario():
+        d = daemon_for(socket_path, stable_airborne_s=0.05)
+        driver = FakeDriver()
+        node = NodeSession("a", "", d.config.comm_config)
+        node.control = node.stream = d.channel
+        store = RealtimeStateStore({"a": node}, "", "")
+
+        async with driver.server(socket_path):
+            await connect(d)
+            await enter(d)
+            driver.frozen = True
+            first = d.sample("s", 123)
+            node.sync = d.snapshot()
+            assert node.sample(d.channel, d.channel, Sample(**first))
+            status = store.telemetry()["a"]
+            assert status["agent_online"] and status["device_connected"] and status["telemetry_freshness"] == "FRESH"
+            assert first["z_up_m"] is first["enu_pose"]["z_up_m"] is first["lat_deg"] is None
+            for key in ("armable", "local_position_ok", "global_position_ok", "home_position_ok", "failsafe"):
+                assert first["flight_health"][key] is None
+            for i in range(4):
+                await asyncio.sleep(0.05)
+                assert d.sample("s", 124+i) == first
+                assert not node.sample(d.channel, d.channel, Sample(**first))
+            await until(lambda: d.motion.state == "DETACHED")
+            node.sync = d.snapshot()
+            assert store.telemetry()["a"]["telemetry_freshness"] == "STALE"
+            assert not d.adapter.send_stream(velocity(d))
+            driver.v.connected = False
+            driver.frozen = False
+            await until(lambda: len(reports(d)) >= 2)
+            await asyncio.sleep(0.12)
+            assert [e["code"] for e in reports(d)] == ["ROS_STATE_STALE", "PX4_DISCONNECTED"]
+            assert not d.adapter.device_connected and not d.motion.stream(velocity(d))
+            driver.v.connected = True
+            await until(lambda: d.adapter.device_connected)
+            assert not d.active and not d.motion.stream(velocity(d))
+            await d.adapter.disconnect()
+
+    asyncio.run(scenario())
+
+
+def test_s2_s6_actions(socket_path):
+    from swarm_common import Command, uid
+
+    async def scenario():
+        d = daemon_for(socket_path, stable_airborne_s=0.05)
+        driver = FakeDriver()
+        v = driver.v
+
+        def ground():
+            v.in_air, v.armed, v.landed = False, False, True
+            v.flight_phase, v.relative_altitude_m = "ground", 0
+
+        async def basic(action, **params):
+            cmd = Command(cmd_id=uid("cmd"), cmd_seq=1, context_epoch=d.epoch, run_id="r",
+                          capability="control.basic", action=action, params=params, timestamp_ms=0)
+            return (await d.motion.discrete(cmd)).status
+
+        async def completed():
+            await until(lambda: d.motion.current is None)
+            assert reports(d, "control.status")[-1]["status"] == "SUCCEEDED"
+
+        ground()
+        async with driver.server(socket_path):
+            await connect(d)
+            assert await basic("arm") == "REJECTED"
+            v.health_known = v.local_position_ok = True
+            await until(lambda: d.adapter.sample("s", 1).flight_health.armable is False)
+            assert await basic("arm") == "REJECTED" and not driver.calls
+            v.armable = True
+            await until(lambda: d.adapter.sample("s", 1).flight_health.armable)
+            for flight in range(2):
+                assert await basic("arm") == "ACCEPTED"
+                v.armed = True
+                await completed()
+                assert await basic("takeoff", alt_rel_m=11) == "REJECTED"
+                assert await basic("takeoff", alt_rel_m=2) == "ACCEPTED"
+                v.in_air, v.landed, v.flight_phase, v.relative_altitude_m = True, False, "taking_off", 2
+                await asyncio.sleep(0.1)
+                assert d.motion.current
+                v.flight_phase, v.relative_altitude_m = "airborne", 1
+                await asyncio.sleep(0.1)
+                assert d.motion.current
+                v.relative_altitude_m = 2
+                await completed()
+                await enter(d)
+                assert await basic("land") == "ACCEPTED"
+                ground()
+                await completed()
+                assert d.adapter.offboard_state == "OFFBOARD_IDLE" and not d.adapter.control_lost
+            assert driver.calls == ["arm", "takeoff", "offboard_start", "land"] * 2
+            await d.adapter.disconnect()
+
+    asyncio.run(scenario())
+
+
+def test_s3_s4_motion_and_coordinates(socket_path):
+    import math
+    from swarm_comm.channel import Channel, periodic
+
+    async def scenario():
+        d = daemon_for(socket_path, common_height_calibrated=True)
+        a = d.adapter
+        driver = FakeDriver()
+        odom = driver.telemetry.odom
+        odom["vel_enu"][2] = 0.4
+        driver.telemetry.battery.update(valid=True, percentage=105)
+        gate = driver.gates["offboard_start"] = asyncio.Event()
+        async with driver.server(socket_path):
+            await connect(d)
+            for angle in (0, math.pi/2, -math.pi/2, math.pi):
+                odom["quat_wxyz"] = [math.cos(angle/2), 0, 0, math.sin(angle/2)]
+                await until(lambda: a.sample("s", 1).enu_pose["yaw_rad"] == pytest.approx(angle))
+            assert not d.motion.stream(velocity(d))
+            odom["vel_enu"][2] = 0
+            await asyncio.sleep(0.15)
+            assert not d.motion.stream(velocity(d)) and not driver.calls
+            a.offset.dx_m, a.offset.dy_m, a.offset.dz_m = 4, 5, 6
+            a.offset.dyaw_rad = math.pi/2
+            sample = a.sample("s", 1)
+            assert sample.battery_percent == 100 and sample.z_up_m == 9
+            assert sample.enu_pose == pytest.approx(dict(x_e_m=2, y_n_m=6, z_up_m=9, z_rel_m=2.5, yaw_rad=-math.pi/2))
+            assert sample.enu_vel == pytest.approx(dict(vx_e_mps=0, vy_n_mps=1, vz_u_mps=0))
+            await asyncio.sleep(0.5)
+            for bad in [dict(vx_mps=math.nan), dict(vy_mps=math.inf), dict(vx_mps=2, vy_mps=1),
+                        dict(vz_mps=1.1), dict(yaw_rate_radps=-1.1)]:
+                assert not d.motion.stream(velocity(d, **bad))
+            for _ in range(3):
+                assert d.motion.stream(velocity(d))
+            await until(lambda: len(driver.velocities) == 3 and driver.calls)
+            assert driver.calls == ["offboard_start"] and a.offboard_state == "OFFBOARD_ENTERING"
+            assert driver.velocities[0]["frame_id"] == "odom"
+            assert driver.velocities[0]["vx"] == pytest.approx(0) and driver.velocities[0]["vy"] == -1
+            # 服务回执挂起期间仍可按节拍入队心跳。
+            channel = Channel(d.config.agent_id, "ground", None, Mock())
+            heartbeat = asyncio.create_task(periodic(0.02, channel.ping))
+            try:
+                await until(lambda: len(channel.pings) >= 3, 0.3)
+                assert a.offboard_state == "OFFBOARD_ENTERING"
+            finally:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
+            a.release_control()
+            await until(lambda: "offboard_stop" in driver.calls)
+            gate.set()
+            await until(lambda: not a._pending)
+            assert a.offboard_state == "OFFBOARD_IDLE"
+            await enter(d)
+            d.motion._interrupt()
+            await until(lambda: driver.velocities[-1]["vx"] == driver.velocities[-1]["vy"] == 0)
+            assert a.offboard_state == "OFFBOARD_ACTIVE" and driver.calls.count("offboard_stop") == 1
+            await a.disconnect()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("phase", ["taking_off", "offboard", "late"])
+def test_s5_hold(socket_path, phase):
+    async def scenario():
+        d = daemon_for(socket_path, stable_airborne_s=0.05)
+        driver = FakeDriver()
+        driver.v.flight_mode, driver.v.flight_phase = "TAKEOFF", "taking_off"
+        if phase == "late":
+            gate = driver.gates["hold"] = asyncio.Event()
+        async with driver.server(socket_path):
+            await connect(d)
+            if phase == "offboard":
+                driver.v.flight_phase = "airborne"
+                await enter(d)
+            await d.motion.hold("LINK_LOST")
+            assert driver.calls[-1] == "hold"
+            if phase == "late":
+                assert reports(d)[-1]["code"] == "HOLD_TIMEOUT"
+                gate.set()
+                await until(lambda: d.adapter.in_safe_hold)
+                assert not d.active and d.motion.state == "DETACHED" and not d.adapter._pending
+            else:
+                assert d.motion.hold_feedback == "CONFIRMED" and d.adapter.in_safe_hold
+                assert d.motion.state == "HOLDING" and not d.adapter.control_lost
+            await d.adapter.disconnect()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode,reason", [
+    ("POSCTL", "RC_OVERRIDE"), ("HOLD", "CONTROL_LOST"), ("LAND", "CONTROL_LOST"),
+    ("UNKNOWN", "CONTROL_LOST"), ("RETURN_TO_LAUNCH", "CONTROL_LOST"),
+    ("failsafe", "FAILSAFE"), ("jump", "POSITION_FAULT"), ("lost", "POSITION_FAULT"),
+])
+def test_s7_s8_and_position(socket_path, mode, reason):
+    async def scenario():
+        d = daemon_for(socket_path, stable_airborne_s=0.05)
+        driver = FakeDriver()
+        v = driver.v
+        v.health_known = v.local_position_ok = True
+        async with driver.server(socket_path):
+            await connect(d)
+            await enter(d)
+            epoch = d.epoch
+            if mode == "jump":
+                driver.telemetry.odom["pos_enu"][0] += 10
+            elif mode == "lost":
+                v.local_position_ok = False
+            elif mode == "failsafe":
+                v.failsafe_known = v.failsafe = True
+            else:
+                v.flight_mode, v.offboard = mode, False
+            await until(lambda: d.motion.state == "DETACHED")
+            assert not d.active and d.motion.resume("r", epoch)
+            assert d.adapter.rc_override == d.adapter.takeover_seen == (reason == "RC_OVERRIDE")
+            assert d.adapter.control_lost == (reason == "CONTROL_LOST")
+            assert d.adapter.offboard_state == "OFFBOARD_IDLE"
+            assert not d.adapter.send_stream(velocity(d)) and not await d.adapter.execute("arm", {}, 1)
+            await asyncio.sleep(0.12)
+            assert [(e["code"], e["severity"]) for e in reports(d)] == [(reason, "CRITICAL")]
+            assert driver.calls.count("offboard_start") == 1 and driver.velocities[-1]["vx"] == 0
+            await d.adapter.disconnect()
+
+    asyncio.run(scenario())
+
+
+def test_s9_sigkill_and_socket_ownership(socket_path):
+    async def scenario():
+        path = Path(socket_path)
+        driver = FakeDriver()
+        path.write_text("keep")
+        with pytest.raises(FileExistsError):
+            async with driver.server(path):
+                pytest.fail("误删普通文件")
+        assert path.read_text() == "keep"
+        path.unlink()
+        async with await asyncio.start_unix_server(lambda r, w: w.close(), socket_path):
+            with pytest.raises(OSError):
+                async with driver.server(path):
+                    pytest.fail("抢占监听中的 socket")
+            assert path.is_socket()
+
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", """
+import asyncio, sys
+from types import SimpleNamespace
+from ros_drivers.bridges.uds_server import BridgeServer, Telemetry
+
+async def main():
+    telemetry = Telemetry()
+    def snapshot():
+        telemetry.state(SimpleNamespace(**fields))
+        return telemetry.snapshot()
+    async with BridgeServer(sys.argv[1], snapshot, None, None):
+        print("ready", flush=True)
+        await asyncio.Event().wait()
+""" + f"fields = {vars(vehicle())!r}\nasyncio.run(main())", socket_path, cwd=ROOT, stdout=asyncio.subprocess.PIPE)
+        d = daemon_for(socket_path)
+        try:
+            assert await asyncio.wait_for(child.stdout.readline(), 3) == b"ready\n"
+            await connect(d)
+            session = d.sample("s", 1)["session_id"]
+            with pytest.raises(BlockingIOError):
+                async with driver.server(socket_path):
+                    pytest.fail("抢占活跃 Bridge")
+            assert d.adapter.device_connected
+        finally:
+            if child.returncode is None:
+                child.kill()
+            await child.wait()
+        await until(lambda: not d.adapter.device_connected)
+        assert path.is_socket() and not d.active and d.motion.state == "DETACHED"
+        assert reports(d)[-1]["code"] == "BRIDGE_DISCONNECTED"
+        async with driver.server(socket_path):
+            await until(lambda: d.adapter.device_connected)
+            sample = d.sample("s", 999)
+            assert sample["session_id"] != session and sample["sample_seq"] == 1
+            assert not d.motion.stream(velocity(d))
+            await d.adapter.disconnect()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reason", ["OFFBOARD_TIMEOUT", "OFFBOARD_REJECTED", "PX4_DISCONNECTED"])
+def test_s3_s10_revoke_on_failure(socket_path, reason):
+    async def scenario():
+        d = daemon_for(socket_path, stable_airborne_s=0.05, cmd_timeout_s=0.25)
+        driver = FakeDriver()
+        async with driver.server(socket_path):
+            await connect(d)
+            if reason == "PX4_DISCONNECTED":
+                await enter(d)
+                driver.v.connected = False
+            else:
+                if reason == "OFFBOARD_TIMEOUT":
+                    driver.gates["offboard_start"] = asyncio.Event()
+                else:
+                    driver.reject = "offboard_start"
+                await until(lambda: d.motion.stream(velocity(d)))
+            await until(lambda: d.motion.state == "DETACHED")
+            assert reports(d)[-1]["code"] == reason
+            assert not d.active and not d.adapter._pending and d.adapter.offboard_state == "OFFBOARD_IDLE"
+            assert not d.motion.stream(velocity(d))
+            await d.adapter.disconnect()
+
+    asyncio.run(scenario())
+
+
+def test_offboard_ack_before_telemetry(socket_path):
+    async def scenario():
+        d = daemon_for(socket_path, stable_airborne_s=0.05)
+        driver = FakeDriver()
+        driver.auto_offboard = False
+        async with driver.server(socket_path):
+            await connect(d)
+            await until(lambda: d.motion.stream(velocity(d)))
+            await until(lambda: d.adapter.offboard_state == "OFFBOARD_ACTIVE")
+            first = d.sample("s", 1)["sample_seq"]
+            await until(lambda: d.sample("s", 2)["sample_seq"] >= first + 3)
+            assert d.adapter.flight_mode == "HOLD" and d.motion.state == "ACTIVE"
+            assert not d.adapter.control_lost and not reports(d)
+            driver.v.flight_mode, driver.v.offboard = "OFFBOARD", True
+            await until(lambda: d.adapter.flight_mode == "OFFBOARD")
+            driver.v.flight_mode, driver.v.offboard = "HOLD", False
+            await until(lambda: d.motion.state == "DETACHED", 0.3)
+            assert d.adapter.control_lost and not d.active
+            assert reports(d)[-1]["code"] == "CONTROL_LOST"
+            await d.adapter.disconnect()
+
+    asyncio.run(scenario())
+
+
+def test_offboard_unconfirmed_timeout(socket_path):
+    async def scenario():
+        d = daemon_for(socket_path, stable_airborne_s=0.05, offboard_confirm_timeout_s=0.25)
+        driver = FakeDriver()
+        driver.auto_offboard = False
+        async with driver.server(socket_path):
+            await connect(d)
+            await until(lambda: d.motion.stream(velocity(d)))
+            await until(lambda: d.adapter.offboard_state == "OFFBOARD_ACTIVE")
+            start = time.monotonic()
+            await until(lambda: d.motion.state == "DETACHED", 0.6)
+            assert time.monotonic() - start >= 0.22
+            assert d.adapter.device_connected and d.adapter.control_lost and not d.active
+            assert reports(d)[-1]["code"] == "CONTROL_LOST"
+            assert not d.adapter.send_stream(velocity(d))
+            await d.adapter.disconnect()
+
+    asyncio.run(scenario())
+
+
+def test_idle_bridge_reconnect(socket_path):
+    async def scenario():
+        d = daemon_for(socket_path, active=False)
+        driver = FakeDriver()
+        await d.adapter.connect()
+        await until(lambda: reports(d))
+        assert reports(d)[0]["code"] == "BRIDGE_DISCONNECTED"
+        assert reports(d)[0]["severity"] == "WARN" and d.snapshot().control_state == "IDLE"
+        async with driver.server(socket_path):
+            await until(lambda: d.snapshot().device_connected)
+            assert d.snapshot().control_state == "IDLE"
+            driver.v.flight_mode = "POSCTL"
+            await until(lambda: d.adapter.takeover_seen)
+            assert reports(d)[-1]["severity"] == "CRITICAL" and d.snapshot().control_state == "IDLE"
+            await d.adapter.disconnect()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("reason", ["RC_OVERRIDE", "FAILSAFE", "CONTROL_LOST"])
+def test_offboard_grace_does_not_delay_safety(socket_path, reason):
+    async def scenario():
+        d = daemon_for(socket_path, stable_airborne_s=0.05)
+        driver = FakeDriver()
+        driver.auto_offboard = False
+        async with driver.server(socket_path):
+            await connect(d)
+            await until(lambda: d.motion.stream(velocity(d)))
+            await until(lambda: d.adapter.offboard_state == "OFFBOARD_ACTIVE")
+            if reason == "RC_OVERRIDE":
+                driver.v.flight_mode = "POSCTL"
+            elif reason == "FAILSAFE":
+                driver.v.failsafe_known = driver.v.failsafe = True
+            else:
+                driver.v.in_air = False
+            await until(lambda: d.motion.state == "DETACHED", 0.3)
+            assert reports(d)[-1]["code"] == reason
+            assert d.adapter.control_lost == (reason == "CONTROL_LOST")
+            await d.adapter.disconnect()
+
+    asyncio.run(scenario())

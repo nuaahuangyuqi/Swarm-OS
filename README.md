@@ -1,5 +1,7 @@
 # 无人集群操作系统
 
+**[无人机小白真机接入与局域网 SSH 部署实操手册](docs/guides/real-drone-onboarding.md)** · 先做 PX4 SITL，再做拆桨台架检查。
+
 ## 目录结构
 
 - `packages/`：共享基础包（`swarm_common` M0、`swarm_comm` M4、`swarm_sdk` M3）

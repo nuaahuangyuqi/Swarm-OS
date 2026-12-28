@@ -39,6 +39,12 @@ class MotionArbitrator:
         self.link_lost = False
         self.disconnected_since = None
 
+    @property
+    def safety_fault(self):
+        if self.adapter.rc_override:
+            return "RC_OVERRIDE"
+        return getattr(self.adapter, "safety_fault", None)
+
     def grant(self):
         self.disconnected_since = None
         self.epoch += 1
@@ -96,7 +102,7 @@ class MotionArbitrator:
             return 5002
         if not self.adapter.device_connected:
             return 2002
-        if self.adapter.rc_override or self.adapter.takeover_seen:
+        if self.safety_fault or self.adapter.takeover_seen:
             return 2004
         if self.state != "ACTIVE":
             return 6003
@@ -285,6 +291,8 @@ class MotionArbitrator:
             else:
                 done = sample.armed == (action == "arm")
             if done:
+                if action == "land":
+                    self.adapter.release_control()
                 self.finish(token, "SUCCEEDED")
                 return
             if monotonic() >= deadline:
@@ -373,8 +381,8 @@ class MotionArbitrator:
                     return
                 self.hold_feedback = "ACCEPTED"
                 while token == self.motion_token:
-                    if self.adapter.rc_override or self.adapter.takeover_seen:
-                        self.detach("RC_OVERRIDE")
+                    if self.safety_fault or self.adapter.takeover_seen:
+                        self.detach(self.safety_fault or "RC_OVERRIDE")
                         return
                     if not self.adapter.armed:
                         self.detach("DISARMED")
@@ -391,8 +399,8 @@ class MotionArbitrator:
         self.link_lost = link_age > 2.0
         if not self.schedule.active:
             return
-        if self.adapter.rc_override or self.adapter.takeover_seen:
-            self.detach("RC_OVERRIDE")
+        if self.safety_fault or self.adapter.takeover_seen:
+            self.detach(self.safety_fault or "RC_OVERRIDE")
             return
         if not self.adapter.device_connected:
             now = monotonic()

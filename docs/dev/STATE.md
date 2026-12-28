@@ -1,10 +1,10 @@
 # STATE.md · 开发热记忆（唯一进度真相）
 
 - **初始审计基线**：Git `c23257111c4ff2a6d738848ef6860fc4143358ea`
-- **最近已验收批次**：Batch 10 / T29–T30（未提交，基于 `bfc0d74` 的工作区改动，归档见 [batch-10-T29-T30.md](archive/batch-10-T29-T30.md)，上游核验见 [drone-ws-audit.md](drone-ws-audit.md)）
-- **最近有记录的完整回归**：基于 `bfc0d74` 的 Batch 10 未提交工作区（无 `PYTHONPATH`），unit + integration 206 passed，M4 smoke、`compileall` 与 `bash -n` 全部通过（Batch 10 独立验收实跑）
-- **当前阶段**：阶段 5 · 真机接入（`T29–T30` 已完成，待推进 `T31–T32` 与小白接入教程，随后进入 `T33–T34` 实机现场验证）
-- **当前批次**：待派单（`DRAFT`，下一拟派：`Batch 11` · `T31–T32` 真机遥测/动作/Offboard/保护闭环 + 小白真机接入与 SSH 部署教程）
+- **最近已验收批次**：Batch 11 / T31–T32 + D09 真机接入教程（工作区未提交，基线 `724b68b`，归档见 [batch-11-T31-T32.md](archive/batch-11-T31-T32.md)）
+- **最近有记录的完整回归**：`Batch 11` 返工（无 `PYTHONPATH`，基线 `724b68b` 未提交）：Codex 实跑 unit + integration 230 passed；独立验收复跑 `test_px4_bridge.py` 32 passed、M4 `smoke` 与 `faults --trials 1`、`py_compile`、`git diff --check` 全部通过
+- **当前阶段**：阶段 5 · 真机接入（本机软件代码与 D09 接入教程已全部收齐，仅剩现场 `T33`/`T34`）
+- **当前批次**：待派单（`T33` SITL 与拆桨台架验收 / `T34` 双机联合实飞验收）
 - **真机驱动基线（D09）**：`the-ninth-moon/drone_ws` — ROS 1 `master · v2.1-ros1` + ROS 2 `ros2-humble · v2.1-ros2`（按路线 A，节点 4 仿真收口后于节点 5 一并引入本仓库独立隔离目录，配套 ROS 1/2 Bridge 与小白接入教程）
 - **排除范围**：`web_ui` 前端实现延期；不引入 `drone_server` UDP v2.1 与 `sim_uav`；不改 `docs/m4_experiments/` 历史报告
 
@@ -53,10 +53,10 @@
 **节点 5 · 真机接入（T29 可提前核实）**
 - [x] `T29` P2 上游 `drone_ws` 接口核验与 `/drone/control/hold` 增补
 - [x] `T30` P2 `Px4BridgeAdapter` 与 ROS 1 伴生桥接（UDS JSON Lines）
-- [ ] `T31` P2 真机遥测与四段链路新鲜度（`S1/S9/S10`）
-- [ ] `T32` P2 真机动作、非阻塞 Offboard 与保护（`S2–S8`）
+- [x] `T31` P2 真机遥测与四段链路新鲜度（`S1/S9/S10`）
+- [x] `T32` P2 真机动作、非阻塞 Offboard 与保护（`S2–S8`）
 - [ ] `T33` P2 SITL 与拆桨台架验收
 - [ ] `T34` P2 双机联合实飞验收（`FLY`）
 
 ## 下一步
-- 建议先将已验收的 Batch 10 提交 Git，再由 Gemini 派发 **Batch 11（`T31` 真机遥测与四段链路新鲜度 `S1/S9/S10` + `T32` 非阻塞 Offboard 与保护 `S2–S8` + D09《无人机小白真机接入与局域网 SSH 部署教程》）**；完成后即可在 Linux/机载电脑推进 `T33`（PX4 SITL 与拆桨台架）与 `T34`（双机联合实飞）。
+- 本机所有软件开发任务（`T01–T32`）与 D09《无人机小白真机接入与局域网 SSH 部署实操手册》已全部验收通过。建议先提交当前 `Batch 11` 工作区改动；后续按现场条件依据 [real-drone-onboarding.md](../guides/real-drone-onboarding.md) 推进 `T33`（Linux PX4 SITL 与拆桨台架验收）和 `T34`（双机联合实飞验收）。
