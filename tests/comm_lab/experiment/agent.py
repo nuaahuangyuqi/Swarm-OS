@@ -12,10 +12,14 @@ from .traffic import LocalPeer, Trace, stamp, usable
 
 class Agent(AgentClient):
     def __init__(self, url, name, token, directory, freeze, probe=None, recovery=None):
+        installed = []
+        if recovery:
+            from .recovery import PACKAGE
+            installed.append(dict(**PACKAGE, kind="service", components=["agent"], component_hashes={"agent": "mock-v1"}))
         hello = Hello(**STATE.model_dump(), agent_id=name, device_token=token,
                            device_id="dev-" + name[4:], source_type="sim", adapter_type="sim",
                            agent_boot_id=uid("aboot"), last_ground_boot_id=None,
-                           hardware_capabilities=STATE.effective_capabilities, installed_packages=[])
+                           hardware_capabilities=STATE.effective_capabilities, installed_packages=installed)
         audit = Audit(directory, name)
         super().__init__(url, hello, execute=audit.execute, telemetry=telemetry, on_message=audit,
                          supports_reason=os.getenv("M4_ACK_REASON", "1") != "0",

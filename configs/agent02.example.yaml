@@ -1,0 +1,22 @@
+agent_id: "agt-sim02"
+device_id: "dev-sim02"
+# 真实 token 仅写入仓库外的私有配置
+device_token: "replace-with-agent02-token"
+source_type: "sim"            # "sim" | "real"
+adapter_type: "sim"           # "sim" | "ros1" | "ros2" | "mavlink" | "tello"
+ground_url: "ws://127.0.0.1:8765"
+tls_ca_cert: null
+local_frame_offset: null
+packages_dir: "./algo_packages"
+builtin_primitives_dir: "./algo_packages/builtin_primitives"
+default_active_primitives: {}
+comm_config:
+  heartbeat_s: 0.5
+  rpc_timeout_ms: 1500
+  write_high: 16384
+  write_low: 4096
+  sndbuf: 16384
+  stream_sndbuf: 8192
+  freshness_ms: 800
+  margin_ms: 2
+  local_limit_ms: 100

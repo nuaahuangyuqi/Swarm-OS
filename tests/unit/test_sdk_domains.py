@@ -58,6 +58,16 @@ def test_topics_queue_window_and_retry(monkeypatch):
             assert (await sdk.comm.recv(topic="z")).msg_id == second.msg_id
             assert (await sdk.comm.recv()).msg_id == first.msg_id
             assert sdk.comm.inbox.queue.qsize() == 98
+            # 先到 4 后补 3，超出 W 的序号不得推进水位。
+            third, fourth = packet(), packet()
+            await deliver(fourth, "ACCEPTED")
+            await deliver(third, "ACCEPTED")
+            jump = packet()
+            jump.payload["peer_seq"] = 4 + 257
+            assert await deliver(jump, "REJECTED") == "window_exceeded"
+            assert sdk.comm.inbox.high["r", B, A] == 4
+            assert (await sdk.comm.recv(topic="x")).msg_id == fourth.msg_id
+            assert (await sdk.comm.recv(topic="x")).msg_id == third.msg_id
             await sdk.comm.broadcast({}, topic="all")
             broadcast = await sent.get()
             assert broadcast.target == "broadcast" and broadcast.payload["topic"] == "all"
@@ -71,11 +81,25 @@ def test_topics_queue_window_and_retry(monkeypatch):
             results = await task
             assert set(results) == {B, "ground"} and results[B].outcome == "ACCEPTED"
             assert results["ground"].outcome == "REJECTED" and results["ground"].message == "full"
-            result = await sdk.comm.send(B, {}, delivery="RELIABLE")
-            assert result.outcome == "TIMEOUT_UNKNOWN" and not sdk.comm.sender.pending
-            assert sent.qsize() == 2 and await sent.get() == await sent.get()
+            # 丢弃 B 的回执，另一目标的成功不能随 B 一起超时。
+            task = asyncio.create_task(sdk.comm.broadcast({}, delivery="RELIABLE"))
+            dropped = []
+            for _ in range(3):
+                msg = await sent.get()
+                if msg.target == B:
+                    dropped.append(msg)
+                else:
+                    msg.payload["origin"] = A
+                    ack = receipt(msg, "queued")
+                    await local.deliver(ack.model_copy(update={"sender": "ground"}))
+            results = await task
+            assert results[B].outcome == "TIMEOUT_UNKNOWN" and results["ground"].outcome == "ACCEPTED"
+            assert not sdk.comm.sender.pending and sent.empty()
+            assert len(dropped) == 2 and dropped[0] == dropped[1]
             sdk.stop_event.set()
             assert (await sdk.comm.send(B, {}, delivery="RELIABLE")).outcome == "NOT_SENT"
+            stopped = await sdk.comm.broadcast({}, delivery="RELIABLE")
+            assert {k: r.outcome for k, r in stopped.items()} == {B: "NOT_SENT", "ground": "NOT_SENT"}
 
     asyncio.run(asyncio.wait_for(scenario(), 3))
 

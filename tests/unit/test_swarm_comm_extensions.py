@@ -162,6 +162,9 @@ def test_activation_revoke_replay():
     assert asyncio.run(schedule.start(CFG, launch))["error_code"] == 5002
     schedule.mark_ended("next")
     assert "r1" not in schedule.ended_runs
+    assert asyncio.run(schedule.start(CFG, launch))["status"] == "READY"
+    # 重启后本地去重表为空，旧连接隔离由地空会话完成。
+    assert asyncio.run(Schedule().start(CFG, launch))["status"] == "READY"
 
 
 @pytest.mark.parametrize("auto_increment", [True, False])

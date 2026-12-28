@@ -1,10 +1,10 @@
 # STATE.md · 开发热记忆（唯一进度真相）
 
 - **初始审计基线**：Git `c23257111c4ff2a6d738848ef6860fc4143358ea`
-- **最近已验收批次**：Batch 08 / T25–T26（未提交，基于 `cf3543c` 的工作区改动，归档见 [batch-08-T25-T26.md](archive/batch-08-T25-T26.md)）
-- **最近有记录的完整回归**：基于 `cf3543c` 的 Batch 08 未提交工作区，unit + integration 192 passed，M4 smoke 通过（Batch 08 独立验收实跑）
-- **当前阶段**：阶段 4 · 仿真交付（`T25–T26` 已完成，待收尾 `T27–T28`）
-- **当前批次**：待派单（`DRAFT`，下一拟派：`Batch 09` · `T27–T28` 可复现部署与 M5 仿真全量核销）
+- **最近已验收批次**：Batch 09 / T27–T28（未提交，基于 `dfb5bba` 的工作区改动，归档见 [batch-09-T27-T28.md](archive/batch-09-T27-T28.md)，M5 核销见 [m5-sim-verification.md](m5-sim-verification.md)）
+- **最近有记录的完整回归**：基于 `dfb5bba` 的 Batch 09 未提交工作区（无 `PYTHONPATH`），unit + integration 198 passed，M4 `comm_lab` 11 项专项（`smoke/faults/batch4/e12/e20/e17/e21/e14/e15/e16/e22`）与 `tools/lan_bench` 回环对账全部通过（Batch 09 独立验收实跑）
+- **当前阶段**：阶段 5 · 真机接入（节点 1–4 仿真阶段全部完成，待启动 `T29–T34`）
+- **当前批次**：待派单（`DRAFT`，下一拟派：`Batch 10` · 节点 5 真机驱动引入与桥接）
 - **真机驱动基线（D09）**：`the-ninth-moon/drone_ws` — ROS 1 `master · v2.1-ros1` + ROS 2 `ros2-humble · v2.1-ros2`（按路线 A，节点 4 仿真收口后于节点 5 一并引入本仓库独立隔离目录，配套 ROS 1/2 Bridge 与小白接入教程）
 - **排除范围**：`web_ui` 前端实现延期；不引入 `drone_server` UDP v2.1 与 `sim_uav`；不改 `docs/m4_experiments/` 历史报告
 
@@ -47,8 +47,8 @@
 **节点 4 · 仿真交付**
 - [x] `T25` P1 5 套标准模板
 - [x] `T26` P1 C1 第 6 套模板（`patrol_dual_area` + L2 原语）
-- [ ] `T27` P1 可复现部署与双机配置
-- [ ] `T28` P1 仿真回归与 M5 C/E 核销
+- [x] `T27` P1 可复现部署与双机配置
+- [x] `T28` P1 仿真回归与 M5 C/E 核销
 
 **节点 5 · 真机接入（T29 可提前核实）**
 - [ ] `T29` P2 上游 `drone_ws` 接口核验与 `/drone/control/hold` 增补
@@ -59,4 +59,4 @@
 - [ ] `T34` P2 双机联合实飞验收（`FLY`）
 
 ## 下一步
-- 建议先提交 Batch 08（含 D09 决策与 `T25–T26` 6 套模板），再由 Gemini 派单 **Batch 09（节点 4 收尾 · `T27` 可复现部署与双机配置 + `T28` M5 仿真全量回归与 C/E 核销）**；收尾后进入节点 5（按 D09 引入 `drone_ws` ROS 1/2 驱动、落地 `Px4BridgeAdapter` 与小白真机接入教程）。
+- 建议先将已验收的 Batch 09（节点 4 全面收口）提交 Git；随后进入 **节点 5 · 真机接入（`T29–T34`）**：按 D09 将 `the-ninth-moon/drone_ws` 的 ROS 1（`v2.1-ros1`）与 ROS 2（`v2.1-ros2`）底层驱动引入本仓库独立隔离目录并核验接口（`T29`），实现纯 Python `Px4BridgeAdapter` 与 ROS 1/2 伴生 Bridge（`T30–T32`），完成 SITL/拆桨台架/双机实飞验收（`T33–T34`）及零基础真机接入与 SSH 部署教程。

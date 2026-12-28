@@ -115,3 +115,35 @@ def test_managed_motion(mode):
             assert agent.adapter.x == 3
 
     asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+def test_patrol_waits_for_each_action():
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from algo_packages.main_tasks.patrol_dual_area.agent.main import execute
+
+    async def scenario():
+        events = []
+
+        async def send(action):
+            events.append(action)
+            return SimpleNamespace(outcome="ACCEPTED", cmd_id=action)
+
+        async def wait(cmd_id, *, timeout):
+            await asyncio.sleep(0)
+            events.append("done:" + cmd_id)
+            return SimpleNamespace(status="SUCCEEDED")
+
+        uav = SimpleNamespace(arm=lambda: send("arm"), takeoff=lambda height: send("takeoff"),
+                              land=lambda: send("land"))
+        control = SimpleNamespace(call=lambda tag, action, task: send(action), wait_done=wait)
+        cap = SimpleNamespace(subscribe=AsyncMock(), latest=Mock(return_value=None))
+        sdk = SimpleNamespace(uav=lambda: uav, control=control, capability=cap, is_stopping=False,
+                              sleep=asyncio.sleep, report_progress=AsyncMock())
+        task = dict(frame="LOCAL_ENU", z_mode="REL_HOME", waypoints=[{}], alt_rel_m=3)
+        assert await execute(sdk, task) == (True, 0, True)
+        assert events == ["arm", "done:arm", "takeoff", "done:takeoff",
+                          "follow_waypoints", "done:follow_waypoints", "land", "done:land"]
+        cap.latest.assert_called_with("vision.target_detect", max_age_s=0.5)
+
+    asyncio.run(scenario())

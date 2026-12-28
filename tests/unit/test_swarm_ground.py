@@ -182,11 +182,13 @@ def test_monitor_loss_thresholds_and_latched_gap(ground):
     async def scenario():
         scheduler, link = ground.scheduler, ground.link
         pkg = ground.registry.packages["pkg.mock.central"]
-        run = make_run("r", pkg, [NAME], RunInputs(spatial=dict(type="none", frame="LOCAL_ENU", points=[])), None)
+        other = "agt-sim02"
+        run = make_run("r", pkg, [NAME, other], RunInputs(spatial=dict(type="none", frame="LOCAL_ENU", points=[])), None)
         run.status = run.instances["ground"].status = "RUNNING"
         scheduler.current_main_run = run
         link.state.run = run.run_id
         link.last_seen[NAME] = 0
+        link.last_seen[other] = 4
         participant = run.participants[NAME]
         for now in (2.1, 4.9, 5.0):
             scheduler.evaluate(run, now)
@@ -199,7 +201,10 @@ def test_monitor_loss_thresholds_and_latched_gap(ground):
         link.last_seen[NAME] = 6
         scheduler.evaluate(run, 6)
         assert participant.status == "HOLDING" and participant.has_data_gap and run.has_data_gap
+        scheduler.evaluate(run, 10)
+        assert run.participants[other].status == "LOST" and participant.status == "HOLDING"
         scheduler.evaluate(run, 12)
+        assert scheduler.lost_since["r"] == 12
         scheduler.evaluate(run, 26.99)
         assert run.status == "RUNNING"
         scheduler.evaluate(run, 27)

@@ -22,11 +22,9 @@ def config(run, role):
     service = role == "service"
     cfg = dict(run_id=run, kind="service" if service else "main_task", package_id="pkg.mock.observer",
                version="1.0", manifest_hash="mock-v1", component_hashes={},
-               component_role=role, grant_control=not service)
+               component_role="agent" if service else role, grant_control=not service)
     if role == "agent":
         cfg["peers"] = [GROUND, A, B]
-    if service:
-        cfg["capability"] = CAPABILITY
     return cfg
 
 

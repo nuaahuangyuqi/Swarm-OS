@@ -7,7 +7,7 @@ from swarm_common import Envelope
 from swarm_comm.channel import Channel
 from swarm_comm.realtime import RealtimeStateStore
 from .components import Components
-from .recovery import RecoveryExperiment
+from .recovery import RecoveryExperiment, SERVICE
 
 
 class InterfaceGround(RecoveryExperiment):
@@ -91,7 +91,7 @@ class InterfaceGround(RecoveryExperiment):
                 return
             self.instances[key] = p
             self.trace("status", name, run, p)
-            if p["component_role"] == "service":
+            if run == SERVICE:
                 if p["status"] == "RUNNING":
                     self.store.active_services[run] = p
                 else:
@@ -103,7 +103,7 @@ class InterfaceGround(RecoveryExperiment):
                     self.running.discard(name)
             self.store.event(dict(code="INSTANCE", **p))
         elif msg.msg_type == "event.report":
-            self.store.event(dict(host=name, run_id=run, **p))
-            self.trace("event", name, p["code"], p.get("index"))
+            self.store.event(p)
+            self.trace("event", name, p["code"], p["detail"].get("index"))
         else:
             await super().receive(node, ch, msg)

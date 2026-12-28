@@ -199,6 +199,10 @@ def test_e23_activation_timeout():
             original = blocked.handle_other
             times = {}
             revoked, reaped = {}, {}
+            from unittest.mock import AsyncMock, Mock
+            for agent in e.agents.values():
+                agent.adapter.execute = AsyncMock(wraps=agent.adapter.execute)
+                agent.adapter.send_stream = Mock(wraps=agent.adapter.send_stream)
 
             async def omit_activation(ch, msg):
                 if msg.msg_type == "run.activate":
@@ -240,6 +244,8 @@ def test_e23_activation_timeout():
             decision = failure - times["activation"]
             assert 2.9 < decision < 3.5
             for name, agent in e.agents.items():
+                agent.adapter.execute.assert_not_called()
+                agent.adapter.send_stream.assert_not_called()
                 assert failure <= revoked[name] <= reaped[name] < failure + 3.5
                 assert agent.active is None and not agent.supervisor.children
             assert 0 <= times["ground"] - failure < 3.5
@@ -386,8 +392,12 @@ def test_e29_e30_detached_and_e32_plugin_event():
             await until(lambda: any(i["code"] == "PRIMITIVE_FAILED" for i in e.g.store.recent_events))
             plugin.start = original
             assert (await e.api(f"agents/{A}/resume", {"run_id": run.run_id}))["outcome"] == "ACCEPTED"
+            disconnected = time.monotonic()
             agent.adapter.set_connected(False)
             await until(lambda: run.participants[A].status == "DETACHED")
+            assert time.monotonic() - disconnected >= 1.5
+            await until(lambda: any(event["code"] == "DEVICE_DISCONNECTED" and event["severity"] == "CRITICAL"
+                                    for event in e.g.store.recent_events))
             assert e.g.server.nodes[A].online and not e.g.server.nodes[A].fresh
             agent.adapter.set_connected(True)
             await until(lambda: e.g.server.nodes[A].fresh)
@@ -463,69 +473,117 @@ def test_e24_late_success_and_e25_slow_process(delayed):
     asyncio.run(scenario())
 
 
-def test_separate_cli_processes(tmp_path):
-    """额外检查 editable 安装、命令行配置、跨进程通信与地面组件运行。"""
+def test_separate_cli_processes(tmp_path, monkeypatch):
+    """独立安装、分节点预部署、冷启动对账与同版本源码漂移。"""
+    import os
     import signal
     import sys
+    from urllib.error import URLError
 
     import yaml
 
-    async def scenario():
-        env = Lab((A, B))
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        env.url = f"127.0.0.1:{port}"
-        processes = []
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    package = "pkg.external.survey"
+    body = dict(package_id=package, version="0.1.0", participants=[A, B])
+    service = dict(body, package_id="pkg.template.minimal_service")
+    env = Lab((A, B))
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env.url = f"127.0.0.1:{port}"
+    processes = []
 
-        async def launch(module, name, settings):
-            path = tmp_path / f"{name}.yaml"
-            path.write_text(yaml.safe_dump(settings))
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable, "-m", module, "--config", str(path), cwd=tmp_path)
-            processes.append(proc)
+    async def launch(name):
+        module = "swarm_ground" if name == "ground" else "swarm_agent"
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", module, "--config", str(tmp_path / name / "configs/node.yaml"),
+            cwd=tmp_path, start_new_session=True)
+        processes.append(proc)
+        return proc
 
+    async def shutdown(proc):
+        proc.send_signal(signal.SIGINT)
         try:
-            directory = ROOT / "algo_packages"
-            config = yaml.safe_load((ROOT / "configs/ground.example.yaml").read_text())
-            config.update(listen_host="127.0.0.1", listen_port=port, devices=env.config.devices,
-                          ground_packages_dir=str(directory))
-            await launch("swarm_ground", "ground", config)
-            for name in (A, B):
-                config = yaml.safe_load((ROOT / "configs/agent.example.yaml").read_text())
-                config.update(agent_id=name, device_id="dev-" + name, device_token=env.config.devices[name],
-                              ground_url="ws://" + env.url, packages_dir=str(directory),
-                              builtin_primitives_dir=str(directory / "builtin_primitives"))
-                await launch("swarm_agent", name, config)
-            async with asyncio.timeout(10):
-                while True:
-                    assert all(p.returncode is None for p in processes)
-                    try:
-                        state = await env.api("state")
-                    except OSError:
-                        await asyncio.sleep(0.1)
-                        continue
-                    if all(a["telemetry_freshness"] == "FRESH" for a in state["agents"].values()):
-                        break
-                    await asyncio.sleep(0.05)
-                run = await env.api("runs", dict(package_id=HYBRID, version="1.0.0", participants=[A, B]))
-                assert run["status"] == "STARTING"
-                while True:
-                    state = await env.api("state")
-                    run = state["current_main_run"]
-                    if run["status"] not in ("STARTING", "RUNNING") and not any(a["reconciling"] for a in state["agents"].values()):
-                        break
-                    await asyncio.sleep(0.05)
-                assert run["status"] == "SUCCEEDED" and len(run["node_results"]) == 3
-        finally:
-            for proc in reversed(processes):
-                if proc.returncode is None:
-                    proc.send_signal(signal.SIGINT)
+            await asyncio.wait_for(proc.wait(), 6)
+        except TimeoutError:
+            os.killpg(proc.pid, signal.SIGKILL)
+            await proc.wait()
+            raise
+        # 算法子进程继承宿主进程组，宿主退出后该组应消失。
+        with pytest.raises(ProcessLookupError):
+            os.killpg(proc.pid, 0)
+
+    async def wait_state(check):
+        async with asyncio.timeout(15):
+            while True:
                 try:
-                    await asyncio.wait_for(proc.wait(), 4)
-                except TimeoutError:
-                    proc.kill()
-                    await proc.wait()
+                    state = await env.api("state")
+                except URLError as exc:
+                    if not isinstance(exc.reason, ConnectionRefusedError):
+                        raise
+                else:
+                    if check(state):
+                        return state
+                await asyncio.sleep(0.05)
+
+    def ready(state):
+        return set(state["agents"]) == {A, B} and all(
+            a["telemetry_freshness"] == "FRESH" and not a["reconciling"] for a in state["agents"].values())
+
+    async def scenario():
+        for name, template in [("ground", "ground"), (A, "agent"), (B, "agent02")]:
+            root = tmp_path / name
+            (root / "configs").mkdir(parents=True)
+            cfg = yaml.safe_load((ROOT / f"configs/{template}.example.yaml").read_text())
+            if name == "ground":
+                cfg["listen_port"] = port
+            else:
+                cfg["ground_url"] = "ws://" + env.url
+                (root / "algo_packages/builtin_primitives").mkdir(parents=True)
+            (root / "configs/node.yaml").write_text(yaml.safe_dump(cfg))
+            for src in ("main_tasks/minimal_hybrid", "services/minimal_service"):
+                dst = root / "algo_packages" / Path(src).name
+                shutil.copytree(ROOT / "algo_packages" / src, dst,
+                                ignore=shutil.ignore_patterns("agent" if name == "ground" else "ground", "__pycache__"))
+            manifest = root / "algo_packages/minimal_hybrid/manifest.yaml"
+            manifest.write_text(manifest.read_text().replace("pkg.template.minimal_hybrid", package))
+            if name != "ground":
+                entry = manifest.parent / "agent/main.py"
+                entry.write_text(entry.read_text().replace("采样回传", "外部采样"))
+        try:
+            ground = await launch("ground")
+            await launch(A)
+            second = await launch(B)
+            await wait_state(ready)
+            key = (await env.api("runs", service))["run_id"]
+            await wait_state(lambda s: s["active_services"].get(key, {}).get("status") == "RUNNING")
+            await shutdown(ground)
+            await launch("ground")
+            await wait_state(lambda s: ready(s) and key in s["active_services"] and all(
+                "vision.target_detect" in a["effective_capabilities"] for a in s["agents"].values()))
+            assert (await env.api("runs/preflight", body))["ok"]
+            run_id = (await env.api("runs", body))["run_id"]
+            state = await wait_state(lambda s: ready(s) and s["current_main_run"]["status"] == "SUCCEEDED")
+            run = state["current_main_run"]
+            assert run["run_id"] == run_id and run["result"]["business_success"]
+            assert set(run["node_results"]) == {"ground", A, B}
+            assert all(run["node_results"][n]["summary"] == "外部采样" for n in (A, B))
+            await env.api(f"runs/{key}/stop", {})
+            await wait_state(lambda s: key not in s["active_services"] and ready(s))
+            await shutdown(second)
+            await wait_state(lambda s: not s["agents"][B]["agent_online"])
+            source = tmp_path / B / "algo_packages/minimal_hybrid/agent/main.py"
+            source.write_text(source.read_text() + "\n# 同版本变更\n")
+            await launch(B)
+            await wait_state(ready)
+            with pytest.raises(HTTPError) as error:
+                await env.api("runs/preflight", body)
+            assert json.load(error.value)["error_code"] == 4003
+        finally:
+            async with asyncio.TaskGroup() as cleanup:
+                for proc in reversed(processes):
+                    if proc.returncode is None:
+                        cleanup.create_task(shutdown(proc))
 
     asyncio.run(scenario())
 
@@ -1030,5 +1088,93 @@ def test_rest_primitive_recheck_and_failed_service():
             failures = [x for x in events if x["run_id"] == key and x["code"] == "START_FAILED"]
             assert len(failures) == 1 and failures[0]["detail"]["error_code"] == 3003
             assert (await e.api(f"runs/{key}/stop", {}))["status"] == "FAILED"
+
+    asyncio.run(scenario())
+
+
+def test_frozen_sample_blocks_preflight():
+    async def scenario():
+        async with lab() as e:
+            node = e.g.server.nodes[A]
+            pongs = node.control.pongs
+            sample = e.agents[A].latest
+            e.agents[A].adapter.sample = lambda session, seq: sample
+            await until(lambda: not node.fresh and node.control.pongs > pongs)
+            view = (await e.api("state"))["agents"][A]
+            assert view["agent_online"] and view["device_connected"]
+            assert view["telemetry_freshness"] == "STALE"
+            assert view["telemetry"]["sample_seq"] == sample.sample_seq
+            with pytest.raises(GroundError) as error:
+                e.s.check(CENTRAL, [A, B])
+            assert error.value.body["error_code"] == 2002 and not e.s.current_main_run
+
+    asyncio.run(scenario())
+
+
+def test_service_loss_and_run_isolation():
+    async def scenario():
+        async with lab() as e:
+            agent = e.agents[A]
+            service = await e.s.start(SERVICE, [A])
+            await until(lambda: "vision.target" in agent.local.latest)
+            first = await e.s.start(PATROL, [A])
+            await until(lambda: A in first.node_results)
+            with pytest.raises(GroundError) as conflict:
+                await e.s.start(CENTRAL, [A])
+            assert conflict.value.body["error_code"] == 5001
+            agent.supervisor.children[service.run_id].kill()
+            await until(lambda: service.status == "FAILED" and any(
+                event["code"] == "CAPABILITY_LOST" and event["run_id"] == service.run_id
+                for event in e.g.store.recent_events))
+            assert "vision.target" not in agent.local.latest
+            assert "vision.target" not in agent.snapshot().effective_capabilities
+            assert first.status == "RUNNING" and agent.active == first.run_id
+            router = e.g.server.router
+            await e.s.stop(first.run_id)
+            await e.clean()
+            assert router.closed and not router.receipts and not router.expiry
+            assert first.run_id not in agent.local.clients
+            second = await e.s.start(HYBRID, [A, B])
+            assert second.run_id != first.run_id
+            current = e.g.server.router
+            assert current is not router and current.run == second.run_id
+            old = Envelope(sender=A, target=B, run_id=first.run_id, msg_type="peer.msg",
+                           payload=dict(topic="old", delivery="RELIABLE", peer_seq=1, data={}))
+            current.route(e.g.server.nodes[A], old, False)
+            assert current.counts["unauthorized"] == 1 and not any(row[2] == old.msg_id for row in current.forwarded)
+            await until(lambda: second.status == "SUCCEEDED")
+            assert not any(key[0] == first.run_id for key in e.s.progress)
+
+    asyncio.run(scenario())
+
+
+def test_emergency_preempts_blocked_primitive():
+    async def scenario():
+        async with lab((A,)) as e:
+            agent = e.agents[A]
+            await e.api(f"agents/{A}/primitives", dict(package_id="pkg.builtin.waypoint",
+                        capability="control.l2_waypoint", version="1.0.0", enabled=True))
+            await e.s.start(SERVICE, [A])
+            run = await e.s.start(PATROL, [A])
+            await until(lambda: run.result is not None)
+            entered = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            residual = []
+
+            def blocked(cmd, token, ctx):
+                loop.call_soon_threadsafe(entered.set)
+                time.sleep(0.45)
+                residual.append(ctx.send_stream("velocity", "ENU", {}, token))
+                return True
+
+            agent.store.plugins["pkg.builtin.waypoint"].start = blocked
+            request = asyncio.create_task(e.g.link.command(A, run, "control.l2_waypoint", "goto", {}))
+            await asyncio.wait_for(entered.wait(), 2)
+            result = await e.g.link.emergency(A, "TASK", "hold", run.run_id)
+            assert result["outcome"] == "ACCEPTED" and not request.done()
+            assert agent.active is None and agent.motion.state == "DETACHED"
+            assert (await request).outcome == "REJECTED"
+            await until(lambda: residual)
+            assert residual == [False]
 
     asyncio.run(scenario())

@@ -37,10 +37,12 @@ class AgentState:
         instances = []
         caps = ["telemetry.pose"]
         if self.active:
-            instances.append(dict(kind="main_task", run_id=self.active, status="RUNNING"))
+            instances.append(dict(kind="main_task", run_id=self.active, status="RUNNING",
+                                  package_id="pkg.mock.counter", version="1.0", state_seq=1))
         if self.observation is not None:
             caps.append(CAPABILITY)
-            instances.append(dict(**PACKAGE, kind="service", run_id=SERVICE, status="RUNNING"))
+            instances.append(dict(kind="service", run_id=SERVICE, status="RUNNING", state_seq=1,
+                                  package_id=PACKAGE["package_id"], version=PACKAGE["version"]))
         return State(context_epoch=self.epoch, control_state="ACTIVE" if self.active else "IDLE", active_run_id=self.active,
                      active_motion_source=None, device_connected=True, running_instances=instances,
                      effective_capabilities=caps)
@@ -93,7 +95,7 @@ class AgentState:
                 self.sync()
         elif msg.msg_type == "test.finish":
             assert run == self.active
-            self.results.add(run, {"summary": msg.payload["value"], "business_success": True})
+            self.results.add(run, {"reported_by": self.results.host, "summary": msg.payload["value"], "business_success": True})
             self.results.flush(ch)
         elif msg.msg_type == "run.result_ack":
             attempts = self.results.confirm(msg)
@@ -106,7 +108,7 @@ class AgentState:
 class RecoveryExperiment:
     def __init__(self, ground, directory):
         self.ground = ground
-        self.state = GroundRecovery(PACKAGE)
+        self.state = GroundRecovery(dict(package_id=PACKAGE["package_id"], version=PACKAGE["version"]))
         self.trace = Trace(directory / "ground.jsonl")
         self.hold = set()
         self.fault = None
@@ -124,6 +126,8 @@ class RecoveryExperiment:
         return True
 
     def hello(self, node, hello, restarted):
+        # 摘要随握手安装清单传输，不再写入运行实例。
+        assert any(all(item.get(k) == v for k, v in PACKAGE.items()) for item in hello.installed_packages)
         action, expected = self.state.reconcile(node.name, hello, restarted)
         self.trace("hello", node.name, hello.agent_boot_id, action, expected,
                    hello.effective_capabilities, hello.running_instances)

@@ -7,7 +7,7 @@ import time
 from collections import Counter
 from contextlib import asynccontextmanager
 
-from swarm_common import Envelope
+from swarm_common import Envelope, uid
 from swarm_comm.local import LocalHost
 from swarm_comm.schedule import Schedule
 from .recovery import AgentState, CAPABILITY
@@ -88,6 +88,12 @@ class InterfaceAgent(AgentState):
         self.agent.control.send("instance.status", dict(run_id=run, host=self.agent.name,
                     component_role=role, state_seq=seq, status=status, updated_at_ms=time.time_ns() // 1_000_000), run_id=run)
 
+    def event(self, run, code, **detail):
+        body = dict(event_id=uid("evt"), timestamp_ms=time.time_ns() // 1_000_000,
+                    source=self.agent.name, severity="WARN" if code == "CAPABILITY_LOST" else "INFO",
+                    code=code, title=code, run_id=run, detail=detail)
+        self.agent.control.send("event.report", body, run_id=run)
+
     def lost(self, run, tags):
         cfg = self.schedule.configs.get(run)
         if not cfg:
@@ -97,7 +103,7 @@ class InterfaceAgent(AgentState):
         self.status(run, cfg["component_role"], "FAILED")
         self.sync()
         if tags:
-            self.agent.control.send("event.report", dict(code="CAPABILITY_LOST", tags=tags), run_id=run)
+            self.event(run, "CAPABILITY_LOST", tags=tags)
 
     async def receive(self, ch, msg):
         p, run, kind = msg.payload, msg.run_id, msg.msg_type
@@ -106,8 +112,11 @@ class InterfaceAgent(AgentState):
         if kind == "run.start":
             assert p["run_id"] == run
             new = run not in self.schedule.configs
+            # 线协议只传执行节点，旧 Mock 的 IPC 角色与能力由本地服务夹具补齐。
+            if p["kind"] == "service":
+                p = dict(p, capability=CAPABILITY)
             async def launch(run, role):
-                await self.processes.start(run, role, p.get("peers", []))
+                await self.processes.start(run, "service" if p["kind"] == "service" else role, p.get("peers", []))
             ack = await self.schedule.start(p, launch)
             if new and ack["status"] == "READY" and p.get("component_role"):
                 self.status(run, p["component_role"], "STARTING")
@@ -133,12 +142,12 @@ class InterfaceAgent(AgentState):
             return
         elif kind == "test.cross_run":
             bad = Envelope(msg_type="peer.msg", run_id=run, sender=self.agent.name, target=p["target"],
-                           payload=dict(delivery="RELIABLE", data=dict(case="cross_run")))
+                           payload=dict(topic="default", delivery="RELIABLE", peer_seq=1, data=dict(case="cross_run")))
             self.forward(bad)
             return
         elif kind == "test.events":
             for i in range(p["start"], p["end"]):
-                ch.send("event.report", dict(code="MOCK", index=i, note="x"*p["size"]), run_id=run)
+                self.event(run, "MOCK", index=i, note="x"*p["size"])
             return
         else:
             return await self.local.send(run, kind, p)
