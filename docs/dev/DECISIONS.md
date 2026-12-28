@@ -10,3 +10,4 @@
 - **D06 · 统一幂等与作用域**：端侧本机 IPC 与地空离散控制共享同一按 `run_id` 隔离的 `Ledger` 幂等与 TTL 校验；载荷指纹仅覆盖 `(run_id, capability, action, params)`（排除 `timestamp_ms` 与宿主自增序号）。Ground 端 `run.activated` 省略或置 `null` `context_epoch`；端侧 Agent 必须携带。
 - **D07 · 按组件预部署与集中式能力归属**：Ground 仅对本地存在源码的组件算哈希（缺 `agent` 源码不得阻断启动）；多执行节点以首节点为参考交叉核验 `component_hashes["agent"]`。集中式任务 `ground.required_capabilities` 仍用于核验参与设备；其地面 `SWARM_PEERS` 须为空（从 `Run.instances` 排除自身计算）。冷启动恢复常驻服务按 `(package_id, version)` 关联同次握手 `installed_packages` 核验摘要。
 - **D08 · 范围冻结**：M4 传输核心（双通道、P0–P3、写缓冲、`echo_age_ms`、`W=256` 滑动窗口）保持冻结；`web_ui` 前端实现延期；本机 IPC 新增 `event.push` 用于通知 SDK `CAPABILITY_LOST` 与 `PARTICIPANT_STATE_CHANGED`。
+- **D09 · 同仓内置双 ROS 飞控驱动与机载部署闭环**：节点 5 将 `the-ninth-moon/drone_ws` 的 ROS 1（`v2.1-ros1`）与 ROS 2（`v2.1-ros2`）底层驱动引入本仓库独立隔离目录（补齐 `/drone/control/hold` 并配套 ROS 1/2 伴生 Bridge），继续严格遵守 D01 核心 Python 零 ROS 运行隔离，不引入 `drone_server`；形成“本地开发仿真 → 局域网 SSH 部署机载 Linux”闭环，并在节点 5 补齐零基础真机接入教程。

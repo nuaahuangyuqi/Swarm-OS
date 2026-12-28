@@ -1,0 +1,12 @@
+manifest_version: "1.0"
+package_id: pkg.template.minimal_service
+name: minimal_service
+version: "0.1.0"
+kind: service
+inputs:
+  spatial_type: none
+components:
+  agent:
+    entrypoint: "agent.main:main"
+    required_capabilities: [telemetry.pose]
+    provided_capabilities: [vision.target_detect]

@@ -1,0 +1,15 @@
+manifest_version: "1.0"
+package_id: pkg.template.minimal_hybrid
+name: minimal_hybrid
+version: "0.1.0"
+kind: main_task
+decision_mode: hybrid
+inputs:
+  spatial_type: none
+components:
+  ground:
+    entrypoint: "ground.main:main"
+    required_capabilities: []
+  agent:
+    entrypoint: "agent.main:main"
+    required_capabilities: [telemetry.pose]

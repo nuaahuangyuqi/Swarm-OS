@@ -1,11 +1,11 @@
 # STATE.md · 开发热记忆（唯一进度真相）
 
 - **初始审计基线**：Git `c23257111c4ff2a6d738848ef6860fc4143358ea`
-- **最近已验收批次**：Batch 07 / T20–T24（未提交，基于 `b771b5c` 的工作区改动，归档见 [batch-07-T20-T24.md](archive/batch-07-T20-T24.md)）
-- **最近有记录的完整回归**：基于 `b771b5c` 的 Batch 07 未提交工作区，unit + integration 177 passed，M4 smoke 与 faults --trials 1 通过（Batch 07 独立验收实跑）
-- **当前阶段**：阶段 4 · 仿真交付（节点 1–3 全部完成，待启动 `T25–T28`）
-- **当前批次**：待派单（`DRAFT`，下一拟派：`Batch 08` · 仿真交付）
-- **外部真机基线**：`the-ninth-moon/drone_ws` — ROS 1 `master · v2.1-ros1`（优先）/ ROS 2 `ros2-humble · v2.1-ros2`（预留）
+- **最近已验收批次**：Batch 08 / T25–T26（未提交，基于 `cf3543c` 的工作区改动，归档见 [batch-08-T25-T26.md](archive/batch-08-T25-T26.md)）
+- **最近有记录的完整回归**：基于 `cf3543c` 的 Batch 08 未提交工作区，unit + integration 192 passed，M4 smoke 通过（Batch 08 独立验收实跑）
+- **当前阶段**：阶段 4 · 仿真交付（`T25–T26` 已完成，待收尾 `T27–T28`）
+- **当前批次**：待派单（`DRAFT`，下一拟派：`Batch 09` · `T27–T28` 可复现部署与 M5 仿真全量核销）
+- **真机驱动基线（D09）**：`the-ninth-moon/drone_ws` — ROS 1 `master · v2.1-ros1` + ROS 2 `ros2-humble · v2.1-ros2`（按路线 A，节点 4 仿真收口后于节点 5 一并引入本仓库独立隔离目录，配套 ROS 1/2 Bridge 与小白接入教程）
 - **排除范围**：`web_ui` 前端实现延期；不引入 `drone_server` UDP v2.1 与 `sim_uav`；不改 `docs/m4_experiments/` 历史报告
 
 ## 设计与交接
@@ -45,8 +45,8 @@
 - [x] `T24` P1 后端快照与推送（`type/ts_ms/data`、清 `recorded`、冲突事件）
 
 **节点 4 · 仿真交付**
-- [ ] `T25` P1 5 套标准模板
-- [ ] `T26` P1 C1 第 6 套模板（`patrol_dual_area` + L2 原语）
+- [x] `T25` P1 5 套标准模板
+- [x] `T26` P1 C1 第 6 套模板（`patrol_dual_area` + L2 原语）
 - [ ] `T27` P1 可复现部署与双机配置
 - [ ] `T28` P1 仿真回归与 M5 C/E 核销
 
@@ -59,4 +59,4 @@
 - [ ] `T34` P2 双机联合实飞验收（`FLY`）
 
 ## 下一步
-- 建议先将已验收的 Batch 07 改动提交 Git，再由 Gemini 派单 **节点 4 · 仿真交付（`T25–T28`）**（含 5 套标准模板、C1 第 6 套 `patrol_dual_area` + L2 原语、双机可复现配置及 M5 C/E 仿真回归，并顺带清理旧 `tests/comm_lab/experiment/batch4.py` 夹具）。
+- 建议先提交 Batch 08（含 D09 决策与 `T25–T26` 6 套模板），再由 Gemini 派单 **Batch 09（节点 4 收尾 · `T27` 可复现部署与双机配置 + `T28` M5 仿真全量回归与 C/E 核销）**；收尾后进入节点 5（按 D09 引入 `drone_ws` ROS 1/2 驱动、落地 `Px4BridgeAdapter` 与小白真机接入教程）。

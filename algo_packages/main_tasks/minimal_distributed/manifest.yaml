@@ -1,0 +1,12 @@
+manifest_version: "1.0"
+package_id: pkg.template.minimal_distributed
+name: minimal_distributed
+version: "0.1.0"
+kind: main_task
+decision_mode: distributed
+inputs:
+  spatial_type: none
+components:
+  agent:
+    entrypoint: "agent.main:main"
+    required_capabilities: [telemetry.pose]

@@ -1,0 +1,12 @@
+manifest_version: "1.0"
+package_id: pkg.template.minimal_primitive
+name: minimal_primitive
+version: "0.1.0"
+kind: primitive
+inputs:
+  spatial_type: none
+components:
+  agent:
+    entrypoint: "agent.main:main"
+    required_capabilities: [control.l1_position, telemetry.pose]
+    provided_capabilities: [control.l2_demo]
