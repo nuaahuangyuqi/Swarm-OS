@@ -136,3 +136,40 @@ def test_device_participation(ground, status, busy):
     ground.scheduler.current_main_run = Mock(status=status, participants={NAME: object()})
     assert ground.scheduler.uses_device(NAME) is busy
     assert not ground.scheduler.uses_device("agt-other")
+
+
+@pytest.mark.parametrize("mode,roles", [
+    ("centralized", {"ground"}), ("hybrid", {"ground", "agent"}), ("distributed", {"agent"}),
+])
+def test_component_capabilities(tmp_path, mode, roles):
+    import json
+    from pydantic import ValidationError
+    from swarm_common.manifest import PackageManifest
+    from swarm_ground.registry import PackageRegistry
+
+    components = {role: dict(entrypoint=role + ":main", required_capabilities=[role + ".only"])
+                  for role in ("ground", "agent")}
+    manifest = dict(manifest_version="1", package_id="pkg.test.mode", name="test", version="1",
+                    kind="main_task", decision_mode=mode, inputs=dict(spatial_type="none"))
+    for choice in ({"ground"}, {"agent"}, {"ground", "agent"}):
+        manifest["components"] = {role: components[role] for role in choice}
+        if choice != roles:
+            with pytest.raises(ValidationError):
+                PackageManifest(**manifest)
+        else:
+            (tmp_path / "manifest.yaml").write_text(json.dumps(manifest))
+    if "ground" in roles:
+        (tmp_path / "ground.py").write_text("pass")
+    reg = PackageRegistry(tmp_path)
+    pkg = reg.packages[manifest["package_id"]]
+    data = view()
+    if "agent" in roles:
+        item = dict(pkg.identity(), components=["agent"], component_hashes={"agent": "remote"})
+        data["installed_packages"] = [item]
+    data["effective_capabilities"] = ["ground.only" if "agent" in roles else "agent.only"]
+    with pytest.raises(GroundError) as error:
+        preflight(reg, {NAME: data}, pkg.manifest.package_id, [NAME])
+    assert error.value.body["error_code"] == 3001
+    data["effective_capabilities"] = ["agent.only" if "agent" in roles else "ground.only"]
+    _, _, hashes = preflight(reg, {NAME: data}, pkg.manifest.package_id, [NAME])
+    assert set(hashes) == roles and "agent" not in pkg.component_hashes

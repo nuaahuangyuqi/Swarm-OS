@@ -50,10 +50,13 @@ class PackageStore:
                 raise ValueError(f"重复包 {manifest.package_id}")
             # Agent 不要求部署同包的 Ground 源码。
             local = manifest.model_copy(update={"components": manifest.components.model_copy(update={"ground": None})})
+            hashes = compute_component_hashes(path.parent, local)
+            if "agent" not in hashes:
+                continue
             summary = InstalledPackageSummary(
                 package_id=manifest.package_id, version=manifest.version, kind=manifest.kind,
                 manifest_hash=compute_manifest_hash(manifest),
-                component_hashes=compute_component_hashes(path.parent, local),
+                component_hashes=hashes,
                 is_builtin=path.is_relative_to(builtin), components=["agent"],
                 provided_capabilities=component.provided_capabilities)
             self.packages[manifest.package_id] = Package(path.parent, manifest, summary)

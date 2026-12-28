@@ -89,7 +89,7 @@ def test_stop_does_not_block_reader():
                 await ws.send(emergency(epoch=2).model_dump_json())
                 await received.wait()
                 assert monotonic() - start < 0.05
-                await ws.send(message("sys.ping", ping_id="test").model_dump_json())
+                await ws.send(message("sys.ping", ping_id="test", sender_mono_ms=1).model_dump_json())
                 while Envelope.model_validate_json(await ws.recv()).msg_type != "sys.pong":
                     pass
                 assert not stopped.is_set()

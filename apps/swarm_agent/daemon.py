@@ -58,7 +58,7 @@ class AgentDaemon:
         return getattr(self.client, "control", None)
 
     def snapshot(self):
-        state = self.schedule.snapshot(self.epoch)
+        state = self.schedule.snapshot(self.epoch, self.sequences)
         services = [self.store.packages[c["package_id"]].summary.provided_capabilities
                     for run, c in self.schedule.configs.items()
                     if c["kind"] == "service" and run not in self.schedule.ended_runs]
@@ -309,7 +309,7 @@ class AgentDaemon:
             for tag, package in defaults.items():
                 await self.store.activate(package, tag)
             hello = Hello(agent_id=c.agent_id, device_id=c.device_id, device_token=c.device_token,
-                          adapter_type=c.adapter_type, source_type=c.source_type, agent_boot_id=self.boot,
+                          device_type=c.device_type, adapter_type=c.adapter_type, source_type=c.source_type, agent_boot_id=self.boot,
                           last_ground_boot_id=None, hardware_capabilities=self.adapter.hardware_capabilities,
                           installed_packages=[s.model_dump() for s in self.store.installed],
                           **self.snapshot().model_dump())

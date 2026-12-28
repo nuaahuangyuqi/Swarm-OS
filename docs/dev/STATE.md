@@ -1,31 +1,24 @@
 # STATE.md · 开发热记忆（唯一进度真相）
 
-- **代码基线**：Git `c23257111c4ff2a6d738848ef6860fc4143358ea`（`tests/unit + integration` 基线 75 passed，`run_m4.py smoke` 通过）
+- **初始审计基线**：Git `c23257111c4ff2a6d738848ef6860fc4143358ea`
+- **最近已验收批次**：Batch 02 / T02–T04（基于 `5a1b10c` 的未提交工作区，含新增 `tests/unit/test_wire_contracts.py`，归档见 [batch-02-T02-T04.md](archive/batch-02-T02-T04.md)，尚未提交 Git）
+- **最近有记录的完整回归**：基于 `5a1b10c` 的未提交工作区，unit + integration 119 passed / 1 xfailed，M4 smoke 与 faults --trials 1 通过（Batch 02 独立验收实跑）
 - **当前阶段**：阶段 1 · 启动与保护（首个退出目标：任一必需节点未完成放行前，全队零有效运动输出）
-- **当前批次**：`Batch 02` 待派单（建议目标：`T02` + `T03`）
+- **当前批次**：待派单（`DRAFT`，下一拟派：`Batch 03` · `T05` + `T06`）
 - **外部真机基线**：`the-ninth-moon/drone_ws` — ROS 1 `master · v2.1-ros1`（优先）/ ROS 2 `ros2-humble · v2.1-ros2`（预留）
 - **排除范围**：`web_ui` 前端实现延期；不引入 `drone_server` UDP v2.1 与 `sim_uav`；不改 `docs/m4_experiments/` 历史报告
 
-## Notion 定稿开发文档索引（遇契约疑问按需单篇查阅）
+## 设计与交接
 
-| 模块 | 文档 | URL |
-| --- | --- | --- |
-| 总览 | 00 · 全局架构总览与白话导读（v2.1） | https://app.notion.com/p/444f008194df8188b5b1c2206a59ee1e |
-| M0 | M0 · 系统公共数据契约与状态机（v1.3） | https://app.notion.com/p/444f008194df818a8d22c67708dc2c63 |
-| M1 | M1 · Ground 地面站详细设计方案（v1.3） | https://app.notion.com/p/444f008194df81b593b9d9eb3fad91fe |
-| M2 | M2 · Agent 设备代理详细设计方案（v1.3） | https://app.notion.com/p/444f008194df81688c74f336e7d5817c |
-| M2.1 | M2.1 · 无人机真机接入与飞控适配方案（v1.0） | https://app.notion.com/p/444f008194df812c94ecc0127bd6618d |
-| M3 | M3 · SDK 与算法体系详细设计方案（v1.1） | https://app.notion.com/p/444f008194df819eb81cc207c5b51e11 |
-| M4 | M4 · 通信与数据系统详细设计方案（v1.2） | https://app.notion.com/p/444f008194df811ba682cb7b898b8e0f |
-| M5 | M5 · 仿真、真机联调与集成验收方案（v1.0） | https://app.notion.com/p/444f008194df81b3bf16c9cb7c68c519 |
+[本地规格索引](../specs/README.md) · [冻结决策](DECISIONS.md) · [当前任务及状态](HANDOFF.md)。日常按派单定位本地章节，不调用 Notion MCP。
 
 ## T01–T34 进度总表（明细见 `docs/phase-0-audit.md`）
 
 **节点 1 · 启动与保护**
 - [x] `T01` P0 基线用例（早放行复现与冻结样例）
-- [ ] `T02` P0 身份与遥测（`device_type`、`FlightHealth`、`DeviceInfo`、`run_id`）
-- [ ] `T03` P0 消息契约（握手拒绝、非法载荷隔离、清残留、`run.start` 三字段）
-- [ ] `T04` P0 清单与按组件预部署（无端侧源码不崩、首节点参考核验）
+- [x] `T02` P0 身份与遥测（`device_type`、`FlightHealth`、`DeviceInfo`、`run_id`）
+- [x] `T03` P0 消息契约（握手拒绝、非法载荷隔离、清残留、`run.start` 三字段）
+- [x] `T04` P0 清单与按组件预部署（无端侧源码不崩、首节点参考核验）
 - [ ] `T05` P0 子进程就绪与上下文（`instance.ready`、集中式 `peers` 为空）
 - [ ] `T06` P0 全局启动屏障（`run.running` 放行门控）
 - [ ] `T07` P0 停止与清理（`RECONCILING`、多服务 `installed_packages` 核验）
@@ -66,4 +59,4 @@
 - [ ] `T34` P2 双机联合实飞验收（`FLY`）
 
 ## 下一步
-- 由 Gemini 派发 **Batch 02：`T02`（身份与遥测）与 `T03`（消息契约）**（可按体量决定合并或拆分）。
+- 建议先将 Batch 02 已验收改动提交 Git，再由 Gemini 派单 **Batch 03：`T05`（子进程就绪与上下文）+ `T06`（全局启动屏障）**。

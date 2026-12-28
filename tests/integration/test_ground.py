@@ -2,6 +2,7 @@
 import asyncio
 import json
 import socket
+import shutil
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -75,8 +76,10 @@ class Lab:
 
 
 @asynccontextmanager
-async def lab(names=(A, B)):
+async def lab(names=(A, B), packages=None):
     env = Lab(names)
+    if packages:
+        env.config.ground_packages_dir = packages
     await env.boot()
     try:
         for name in names:
@@ -562,6 +565,9 @@ def test_dynamic_device_lifecycle():
             async with connect("ws://" + e.url + "/ws/control", proxy=None) as ws:
                 hello = Envelope(sender=C, target="ground", msg_type="agent.hello", payload=agent.client.hello.model_dump())
                 await ws.send(hello.model_dump_json())
+                reply = Envelope.model_validate_json(await ws.recv())
+                assert reply.msg_type == "ground.hello_ack" and reply.reply_to == hello.msg_id
+                assert reply.payload["accepted"] is False and reply.payload["reason"] == "AUTH_FAILED"
                 with pytest.raises(ConnectionClosed):
                     await ws.recv()
                 assert ws.close_code == 1008
@@ -602,5 +608,58 @@ def test_delete_busy_device():
             with pytest.raises(HTTPError) as error:
                 await e.api("devices/" + A, method="DELETE")
             assert error.value.code == 409 and json.load(error.value)["error_code"] == 5001
+
+    asyncio.run(scenario())
+
+
+def test_manifest_only_ground(tmp_path):
+    source = ROOT / "algo_packages"
+    for path in source.rglob("manifest.yaml"):
+        dest = tmp_path / path.relative_to(source)
+        dest.parent.mkdir(parents=True)
+        shutil.copyfile(path, dest)
+
+    async def scenario():
+        async with lab(packages=tmp_path) as e:
+            assert e.g.registry.packages[PATROL].component_hashes == {}
+            with pytest.raises(GroundError) as error:
+                e.s.check(PATROL, [A, B])
+            assert error.value.body["error_code"] == 3002
+            assert {s["package_id"] for s in error.value.body["suggested_actions"]} == {SERVICE}
+            installed = next(p for p in e.g.link.installed[B] if p["package_id"] == SERVICE)
+            hashes = installed["component_hashes"]
+            original = hashes["agent"]
+            hashes["agent"] = "sha256:0000000000000000"
+            with pytest.raises(GroundError) as mismatch:
+                await e.s.start(SERVICE, [A, B])
+            assert mismatch.value.body["error_code"] == 4003 and not e.s.active_services
+            hashes["agent"] = original
+            service = await e.s.start(SERVICE, [A, B])
+            assert service.status == "RUNNING" and service.component_hashes == hashes
+            await until(lambda: len(e.g.link.state.service_instances) == 2)
+            assert all(a.schedule.configs[service.run_id]["component_hashes"] == hashes
+                       for a in e.agents.values())
+            e.s.check(PATROL, [A, B])
+            await e.s.stop(service.run_id)
+
+    asyncio.run(scenario())
+
+
+def test_conflict_ack_before_close():
+    async def scenario():
+        async with lab((A,)) as e:
+            node = e.g.server.nodes[A]
+            node.conflict = True
+            hello = Envelope(sender=A, target="ground", msg_type="agent.hello",
+                             payload=e.agents[A].client.hello.model_dump())
+            async with connect("ws://" + e.url + "/ws/control", proxy=None) as ws:
+                await ws.send(hello.model_dump_json())
+                reply = Envelope.model_validate_json(await ws.recv())
+                assert reply.msg_type == "ground.hello_ack" and reply.reply_to == hello.msg_id
+                assert reply.payload["accepted"] is False
+                assert reply.payload["reason"] == "DUPLICATE_AGENT_CONFLICT"
+                with pytest.raises(ConnectionClosed):
+                    await ws.recv()
+                assert ws.close_code == 1008
 
     asyncio.run(scenario())

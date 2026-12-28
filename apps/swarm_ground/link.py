@@ -72,16 +72,29 @@ class GroundLink:
                                 rtt_ms=node.control.last_rtt_ms if node.online else None)
         return result
 
+    def recovery_snapshot(self, name, state):
+        # 实例快照不携带摘要。只关联当前连接握手上报的同包同版本。
+        installed = {(p["package_id"], p["version"]): p for p in self.installed.get(name, [])}
+        instances = []
+        for item in state.running_instances:
+            if item["kind"] == "service":
+                package = installed.get((item["package_id"], item["version"]))
+                if not package or package["kind"] != "service":
+                    continue
+                item = {**item, **package}
+            instances.append(item)
+        return state.model_copy(update={"running_instances": instances})
+
     def hello(self, node, hello, restarted):
         self.installed[node.name] = hello.installed_packages
-        self.identity[node.name] = hello.model_dump(include={"device_id", "adapter_type", "source_type",
+        self.identity[node.name] = hello.model_dump(include={"device_id", "device_type", "adapter_type", "source_type",
                                                           "hardware_capabilities", "agent_boot_id"})
         self.last_seen[node.name] = time.monotonic()
         # 新连接必须重新收到状态和有效遥测，不能沿用上一连接的就绪判据。
         node.sync = None
         node.last_sample = 0
         pending = self.state.cleaning.get(node.name)
-        action, expected = self.state.reconcile(node.name, hello, restarted)
+        action, expected = self.state.reconcile(node.name, self.recovery_snapshot(node.name, hello), restarted)
         if pending and node.name not in self.state.cleaning:
             self.state.cleaning[node.name] = pending
         self.scheduler.recover_services(node.name)
@@ -96,7 +109,7 @@ class GroundLink:
         previous = state.active_run_id or live_main(state)
         if previous and previous != self.state.run and name not in self.state.cleaning:
             self.state.cleaning[name] = dict(run=previous, request=None, ack=False)
-        outcome = self.state.sync(name, state)
+        outcome = self.state.sync(name, self.recovery_snapshot(name, state))
         if outcome == "residual":
             self.state.stop(name, channel)
         self.scheduler.recover_services(name)

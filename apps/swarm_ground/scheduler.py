@@ -4,7 +4,7 @@ import logging
 import time
 from collections import deque
 
-from swarm_common import uid
+from swarm_common import new_run_id
 from swarm_common.models import InstanceSlot, Run, RunParticipant, RunInputs, RunResult
 from swarm_common.states import evaluate_run_status
 from swarm_comm.route import Router
@@ -64,9 +64,10 @@ class RunScheduler:
 
     async def start(self, package_id, agent_ids, inputs=None, enu_origin=None):
         async with self.lock:
-            parsed, origin = self.check(package_id, agent_ids, inputs, enu_origin)
+            parsed, origin, hashes = self.check(package_id, agent_ids, inputs, enu_origin)
             pkg = self.registry.packages[package_id]
-            run = make_run(uid("run"), pkg, agent_ids, parsed, origin)
+            run = make_run(new_run_id(), pkg, agent_ids, parsed, origin)
+            run.component_hashes = hashes
             if run.kind == "main_task":
                 self.current_main_run = run
                 self.epochs.clear()
@@ -97,12 +98,13 @@ class RunScheduler:
     async def startup(self, run, pkg):
         key = run.run_id
         main = run.kind == "main_task"
-        peers = list(run.instances)
+        identity = dict(pkg.identity(), component_hashes=run.component_hashes)
 
         async def prepare(name):
-            reply = await self.link.rpc(name, "run.start", key, **pkg.identity(),
+            reply = await self.link.rpc(name, "run.start", key, **identity,
                                         component_role="agent" if name in run.instances else None,
-                                        grant_control=main, inputs=run.inputs.model_dump(), peers=peers,
+                                        grant_control=main, inputs=run.inputs.model_dump(),
+                                        peers=[h for h in run.instances if h != name],
                                         enu_origin=run.enu_origin.model_dump() if run.enu_origin else None)
             if reply["status"] != "READY":
                 raise GroundError(reply.get("error_code", 5003), f"{name} 启动被拒绝")
@@ -214,9 +216,11 @@ class RunScheduler:
                 pkg = self.registry.packages[info["package_id"]]
                 inputs = RunInputs(spatial=dict(frame="LOCAL_ENU", type="none", points=[]))
                 run = make_run(key, pkg, [], inputs, None)
+                run.component_hashes["agent"] = info["component_hashes"]["agent"]
                 run.status = "RUNNING"
                 self.active_services[key] = run
-            if run.package_id == info["package_id"]:
+            if (run.package_id == info["package_id"]
+                    and run.component_hashes["agent"] == info["component_hashes"]["agent"]):
                 run.participants.setdefault(name, RunParticipant(agent_id=name, status="ACTIVE")).status = "ACTIVE"
                 run.instances.setdefault(name, slot(name)).status = "RUNNING"
 

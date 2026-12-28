@@ -16,11 +16,10 @@ class Schedule:
         self.starting = None
         self.capabilities = {"telemetry.pose"}
 
-    def snapshot(self, epoch):
+    def snapshot(self, epoch, sequences=None):
         instances = [dict(run_id=run, kind=cfg["kind"], status=self.instance_status(run),
-                          component_role="agent", package_id=cfg["package_id"],
-                          version=cfg["version"], manifest_hash=cfg["manifest_hash"],
-                          component_hashes=cfg.get("component_hashes", {}))
+                          package_id=cfg["package_id"], version=cfg["version"],
+                          state_seq=sequences.get(run, 0) if sequences is not None else 0)
                      for run, cfg in self.configs.items() if cfg.get("component_role")]
         return State(context_epoch=epoch, control_state="ACTIVE" if self.active else "IDLE", active_run_id=self.active,
                      active_motion_source=None, device_connected=True, running_instances=instances,

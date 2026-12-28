@@ -18,7 +18,7 @@ from pathlib import Path
 import uvicorn
 
 from swarm_comm.config import CommConfig
-from .agent import run_agent
+from .agent import Agent
 from .ground import Ground
 from .mock import A, B, RUN
 
@@ -54,10 +54,23 @@ def memory(pids):
     return [usage[pid] for pid in pids]
 
 
+def run_agent(metrics, *args):
+    # 从接收端进程读取实际计数，不占用线上事件协议。
+    agent = Agent(*args)
+
+    def record(frame):
+        metrics[0] = frame.seq
+        metrics[1] = agent.control.pongs
+
+    agent.on_stream = record
+    asyncio.run(agent.run())
+
+
 def launch(url, node, directory):
     node.freeze = SPAWN.Event()
+    node.metrics = SPAWN.Array("q", 2)
     node.process = SPAWN.Process(target=run_agent, args=(
-        url, node.name, node.token, directory, node.freeze, getattr(node, "probe", None), getattr(node, "recovery_options", None)))
+        node.metrics, url, node.name, node.token, directory, node.freeze, getattr(node, "probe", None), getattr(node, "recovery_options", None)))
     node.process.start()
 
 
@@ -187,12 +200,12 @@ async def baseline(directory, warm, duration, names):
             assert node.fresh and node.connections == node.streams == 1
             assert node.missing == node.duplicates == node.stream.overwrites == 0
             assert not channel.calls.pending and not channel.calls.mismatch and not channel.calls.late
-            assert node.process.is_alive() and node.peer_seq >= (duration + warm - 1.5) * 19
+            assert node.process.is_alive() and node.metrics[0] >= (duration + warm - 1.5) * 19
             assert len(node.samples) >= duration * 19
-            assert min(node.peer_pongs, channel.pongs) >= (warm + duration) * 1.7 - 2
+            assert min(node.metrics[1], channel.pongs) >= (warm + duration) * 1.7 - 2
             summary[node.name] = dict(rpc=stats(latency[node.name]), telemetry=stats(intervals),
-                samples=len(node.samples), downstream_seq=node.peer_seq, missed=node.missing,
-                pongs=[channel.pongs, node.peer_pongs], executions_including_warmup=sum(expected[node.name].values()),
+                samples=len(node.samples), downstream_seq=node.metrics[0], missed=node.missing,
+                pongs=[channel.pongs, node.metrics[1]], executions_including_warmup=sum(expected[node.name].values()),
                 max_queue=[channel.max_depth, node.stream.max_depth], pending=len(channel.calls.pending))
         assert summary["rpc"].get("p99_ms", 0) <= 50
         assert all(summary[name]["telemetry"].get("p99_ms", 0) <= 100 for name in names)

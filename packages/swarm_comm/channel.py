@@ -1,9 +1,13 @@
 """每条连接独占一个写协程。两端共享心跳、路由身份和队列规则。"""
 import asyncio
+import logging
 import time
 from collections import deque
 
+from pydantic import ValidationError
+
 from swarm_common import Envelope, uid
+from swarm_common.models import PAYLOAD_MODELS, RoutedPeerMessage
 from .rpc import Calls
 
 now = time.monotonic
@@ -20,7 +24,7 @@ async def periodic(period, callback):
 
 
 class Channel:
-    def __init__(self, local, remote, write, trace, *, stream=False):
+    def __init__(self, local, remote, write, trace, *, stream=False, on_invalid=None, legacy=False):
         self.local, self.remote = local, remote
         self.write, self.trace = write, trace
         self.conn_id = uid("stream" if stream else "link", 16)
@@ -32,6 +36,8 @@ class Channel:
         self.paused = False
         self.pause_count = 0
         self.stream = stream
+        self.on_invalid = on_invalid
+        self.legacy = legacy
         self.peers = deque()
         self.peer_bytes = 0
         self.ready = asyncio.Event()
@@ -50,6 +56,10 @@ class Channel:
     def put(self, msg):
         if self.closed:
             return
+        msg.check_run_id()
+        if self.legacy and msg.msg_type in ("control.stream", "run.start"):
+            fields = PAYLOAD_MODELS[msg.msg_type].new_fields
+            msg.payload = {k: v for k, v in msg.payload.items() if k not in fields}
         if msg.msg_type == "peer.msg":
             size = len(msg.model_dump_json().encode())
             if len(self.peers) >= 100 or self.peer_bytes + size > 512 * 1024:
@@ -132,7 +142,7 @@ class Channel:
     def ping(self):
         t = now()
         self.pings = {k: v for k, v in self.pings.items() if t - v[0] <= 5}
-        msg = self.send("sys.ping", {"ping_id": uid("ping"), "sender_mono_ms": t * 1000})
+        msg = self.send("sys.ping", {"ping_id": uid("ping"), "sender_mono_ms": int(t * 1000)})
         self.pings[msg.msg_id] = t, msg.payload["ping_id"]
         self.recent_ping_ids.append((msg.payload["ping_id"], t))
 
@@ -151,11 +161,28 @@ class Channel:
         return bound if bound >= 0 else None
 
     def receive(self, raw):
-        msg = Envelope.model_validate_json(raw)
+        try:
+            msg = Envelope.model_validate_json(raw)
+        except ValidationError:
+            logging.warning("1001 INVALID_SCHEMA: envelope")
+            return
         peer = msg.msg_type in ("peer.msg", "peer.ack")
         routed = peer and self.local == "ground"
         if msg.sender != self.remote or (not routed and msg.target != self.local):
             raise ValueError("连接身份不符")
+        try:
+            msg.check_run_id()
+            model = PAYLOAD_MODELS.get(msg.msg_type)
+            if msg.msg_type == "peer.msg" and self.remote == "ground":
+                model = RoutedPeerMessage
+            # 流数据由消费端在移除实验探针后校验。
+            if model and not (self.stream and msg.msg_type in ("agent.telemetry", "control.stream")):
+                model.model_validate(msg.payload)
+        except ValueError:
+            logging.warning("1001 INVALID_SCHEMA: %s %s", msg.msg_type, msg.msg_id)
+            if self.on_invalid:
+                self.on_invalid(self, msg)
+            return
         self.trace("receive", msg)
         self.last_seen = now()
         if msg.msg_type == "sys.ping":

@@ -3,7 +3,7 @@ import asyncio
 from collections import Counter, defaultdict
 from time import monotonic
 
-from .delivery import DELIVERY_WINDOW_S
+from .delivery import DELIVERY_WINDOW_S, peer_ack
 from .traffic import Budget, KIB
 
 
@@ -30,6 +30,8 @@ class Uplink:
     def send(self, msg, control, stream):
         if msg.msg_type == "peer.ack":
             return None if control.put(msg) else "queue"
+        # 旧版本机 SDK 无 topic 参数，在出站时补齐线上必填字段。
+        msg.payload.setdefault("topic", "default")
         reliable = msg.payload.get("delivery") == "RELIABLE"
         link = control if reliable else stream
         if not link or link.closed:
@@ -89,15 +91,14 @@ class Router:
                 self.counts["ack"] += 1
             return
 
+        if source.name == "ground":
+            msg.payload.setdefault("topic", "default")
         reliable = msg.payload.get("delivery", "BEST_EFFORT") == "RELIABLE"
 
         def reject(reason):
             self.counts[reason] += 1
-            if reliable:
-                info = {"accepted": False, "reason": reason}
-                if reason in ("oversize", "invalid"):
-                    info["error_code"] = 1001
-                source.control.send("peer.ack", info,
+            if reliable and type(msg.payload.get("peer_seq")) is int and msg.payload["peer_seq"] >= 1:
+                source.control.send("peer.ack", peer_ack(msg, reason),
                                     run_id=self.run, reply_to=msg.msg_id)
 
         if reliable == stream or msg.target == source.name or (reliable and msg.target == "broadcast"):

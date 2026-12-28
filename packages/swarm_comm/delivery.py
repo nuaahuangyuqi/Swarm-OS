@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from websockets.exceptions import ConnectionClosed
 
 from swarm_common import Envelope
+from swarm_common.models import PeerAck
 from .rpc import RpcResult
 
 ACK_TIMEOUT_S = 1.5
@@ -54,10 +55,27 @@ class Inbox:
         return "queued"
 
 
+def peer_ack(msg, status):
+    accepted = status in ("queued", "duplicate")
+    if status in ("jump", "stale"):
+        reason = "window_exceeded"
+    elif status in ("offline", "link_changed", "route"):
+        reason = "offline"
+    elif status in ("conflict", "invalid", "oversize"):
+        reason = "conflict"
+    elif accepted:
+        reason = None
+    elif status in ("full", "queue", "global", "rate", "bytes"):
+        reason = "full"
+    else:
+        raise ValueError(f"未知协同回执状态: {status}")
+    return PeerAck(msg_id=msg.msg_id, peer_seq=msg.payload["peer_seq"],
+                   status="ACCEPTED" if accepted else "REJECTED",
+                   reason=reason).model_dump(exclude_none=True)
+
+
 def receipt(msg, status):
-    data = dict(accepted=status in ("queued", "duplicate"), reason=status)
-    if status in ("conflict", "jump", "stale", "oversize"):
-        data["error_code"] = 1001
+    data = peer_ack(msg, status)
     return Envelope(sender=msg.target, target=msg.payload["origin"], run_id=msg.run_id,
                     msg_type="peer.ack", reply_to=msg.msg_id, payload=data)
 
@@ -111,11 +129,19 @@ class PeerSender:
                     await ws.send(raw)
                     sends += 1
                     ack = await asyncio.wait_for(asyncio.shield(future), ACK_TIMEOUT_S)
-                    if not ack["accepted"] and sends > 1:
+                    if "status" in ack:
+                        if ack["msg_id"] != msg.msg_id or ack["peer_seq"] != msg.payload["peer_seq"]:
+                            break
+                        accepted = ack["status"] == "ACCEPTED"
+                        reason = ack.get("reason") or ("queued" if accepted else "REJECTED")
+                    else:
+                        # 本机 IPC 的发送前拒绝仍携带具体限流原因。
+                        accepted, reason = ack["accepted"], ack["reason"]
+                    if not accepted and sends > 1:
                         # 第二次被拒绝不能证明第一次没有入队。
                         break
-                    outcome = "ACCEPTED" if ack["accepted"] else "REJECTED"
-                    return RpcResult(outcome, error_code=ack.get("error_code"), message=ack["reason"]), ack["reason"], sends
+                    outcome = "ACCEPTED" if accepted else "REJECTED"
+                    return RpcResult(outcome, error_code=ack.get("error_code"), message=reason), reason, sends
                 except TimeoutError:
                     continue
                 except (OSError, ConnectionClosed):

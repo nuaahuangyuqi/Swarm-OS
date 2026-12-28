@@ -321,10 +321,47 @@ def test_stale_stream_on_ground_clears_transport_hold():
             # 缺少有效的心跳回显，通信层会先锁住当前 epoch。
             locked = asyncio.Event()
             a.client.trace = lambda event, *args: locked.set() if event == "hold" else None
-            g.node.stream.send("control.stream", dict(run_id="r", context_epoch=2, seq=1), run_id="r")
+            g.node.stream.send("control.stream", dict(run_id="r", context_epoch=2, seq=1,
+                               mode="velocity", frame="ENU", payload={}, timestamp_ms=0), run_id="r")
             await asyncio.wait_for(locked.wait(), 2)
             await until(lambda: a.client.holding_epoch is None
                         and g.node.sync.control_state == "ACTIVE")
             assert a.motion.state == "ACTIVE" and a.adapter.flight_mode == "IDLE"
+
+    asyncio.run(scenario())
+
+
+def test_bad_frames_are_isolated(caplog):
+    async def scenario():
+        async with lab() as (g, agent):
+            epoch = (await g.start("r"))["context_epoch"]
+            ch, stream = g.node.control, g.node.stream
+            before = ch.pongs, agent.client.control.pongs
+            received = asyncio.Queue()
+            ch.trace = lambda stage, msg: received.put_nowait(msg) if (
+                stage == "receive" and msg.msg_type in ("control.ack", "control.emergency_ack")) else None
+            cmd = dict(cmd_id=uid("cmd"), cmd_seq=1, context_epoch=epoch, run_id="r",
+                       action="arm", capability="control.basic", timestamp_ms=0)
+            for kind, payload in [
+                ("control.discrete", dict(cmd, params=[])),
+                ("control.discrete", dict(cmd, run_id="other")),
+                ("control.emergency", dict(cmd_id=uid("cmd"), scope="TASK")),
+            ]:
+                msg = Envelope(sender="ground", target=g.node.name, msg_type=kind, run_id="r", payload=payload)
+                # 直接注入线帧，绕过发送端一致性检查。
+                await ch.socket.send_text(msg.model_dump_json())
+                reply = await asyncio.wait_for(received.get(), 1)
+                assert reply.reply_to == msg.msg_id and reply.payload["cmd_id"] == payload["cmd_id"]
+                assert reply.msg_type == ("control.ack" if kind == "control.discrete" else "control.emergency_ack")
+                assert reply.payload["status"] == "REJECTED" and reply.payload["error_code"] == 1001
+                assert reply.payload["message"] == "INVALID_SCHEMA"
+            stream.send("control.stream", dict(run_id="r", context_epoch=epoch, seq="bad"), run_id="r")
+            await until(lambda: "INVALID_SCHEMA: control.stream" in caplog.text)
+            await until(lambda: ch.pongs > before[0] and agent.client.control.pongs > before[1])
+            assert not agent.adapter.armed and agent.client.holding_epoch is None
+            assert (await g.command("r", epoch, "arm")).outcome == "ACCEPTED"
+            assert g.node.control is ch and g.node.stream is stream
+            assert g.node.connections == g.node.streams == 1
+            await g.call("run.stop", "r")
 
     asyncio.run(scenario())

@@ -49,6 +49,11 @@ class PackageManifest(Wire):
             raise ValueError("至少需要一个组件入口")
         if self.kind == "main_task" and self.decision_mode is None:
             raise ValueError("主任务必须指定 decision_mode")
+        if self.decision_mode is not None:
+            expected = {"centralized": {"ground"}, "hybrid": {"ground", "agent"},
+                        "distributed": {"agent"}}[self.decision_mode]
+            if {role for role, component in self.components if component} != expected:
+                raise ValueError("决策模式与组件组合不匹配")
         if self.kind != "main_task" and self.inputs.spatial_type != "none":
             raise ValueError("服务和原语不接受空间输入")
         if self.kind == "service":
@@ -86,7 +91,7 @@ def compute_component_hashes(package_dir: Path, manifest: PackageManifest) -> di
         else:
             entry = path.with_suffix(".py")
             if not entry.is_file():
-                raise FileNotFoundError(entry)
+                continue
             # 并列 ground.py / agent.py 不能互相污染摘要。
             if entry.parent == root or entry.stem == role:
                 files = {entry}

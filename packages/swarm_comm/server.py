@@ -1,9 +1,11 @@
 """Ground 双通道会话。可选回调负责业务和观测。"""
 import asyncio
+import logging
 import secrets
 import time
 from collections import deque
 
+from pydantic import ValidationError
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 from swarm_common import Envelope, Hello, Welcome, Sample, Sync, uid
@@ -23,9 +25,9 @@ class NodeSession:
         self.history = deque(maxlen=3)
         self.conflict = False
         self.connections = self.streams = self.stale_callbacks = 0
-        self.seq = self.cmd_seq = self.down_seq = self.peer_seq = 0
+        self.seq = self.cmd_seq = self.down_seq = 0
         self.last_sample = self.last_sync = 0
-        self.peer_pongs = self.duplicates = self.missing = 0
+        self.duplicates = self.missing = 0
         self.latest = None
         self.sync = None
 
@@ -110,6 +112,15 @@ class GroundServer:
     def usable(self, node, msg, control):
         return check_freshness(msg, control, node.config, node.trace)
 
+    async def reject_hello(self, ws, msg, reason):
+        ack = Welcome(accepted=False, reason=reason, ground_boot_id=self.boot, link_session_id="",
+                      reconcile_action="REVOKE_AND_STOP", expected_run_id=None,
+                      server_time_ms=time.time_ns() // 1_000_000)
+        reply = Envelope(sender="ground", target=msg.sender, msg_type="ground.hello_ack",
+                         reply_to=msg.msg_id, payload=ack.model_dump())
+        await ws.send_text(reply.model_dump_json())
+        await ws.close(1008)
+
     async def control(self, ws: WebSocket):
         await ws.accept()
         try:
@@ -117,8 +128,8 @@ class GroundServer:
             hello = Hello.model_validate(msg.payload)
             node = self.nodes.get(hello.agent_id)
             if (not node or msg.msg_type != "agent.hello" or msg.target != "ground"
-                    or msg.sender != node.name or not secrets.compare_digest(node.token, hello.device_token)):
-                await ws.close(1008)
+                    or msg.sender != node.name or not secrets.compare_digest(node.token.encode(), hello.device_token.encode())):
+                await self.reject_hello(ws, msg, "AUTH_FAILED")
                 return
             if not self.available(node):
                 await ws.close(1013)
@@ -126,7 +137,7 @@ class GroundServer:
             restarted = node.boot is not None and node.boot != hello.agent_boot_id
             if not node.register(hello.agent_boot_id):
                 self.events.append("DUPLICATE_AGENT_CONFLICT")
-                await ws.close(1008)
+                await self.reject_hello(ws, msg, "DUPLICATE_AGENT_CONFLICT")
                 return
         except (ValueError, TimeoutError):
             await ws.close(1008)
@@ -136,7 +147,8 @@ class GroundServer:
 
         node.epoch = max(node.epoch, hello.context_epoch)
         old, previous = node.control, node.stream
-        ch = Channel("ground", node.name, ws.send_text, self.log)
+        ch = Channel("ground", node.name, ws.send_text, self.log,
+                     legacy="device_type" not in hello.model_fields_set)
         node.control, node.stream = ch, None
         ch.socket = ws
         node.connections += 1
@@ -156,7 +168,7 @@ class GroundServer:
                           reconcile_action=action, expected_run_id=expected,
                           heartbeat_interval_ms=int(self.config.heartbeat_s * 1000),
                           server_time_ms=time.time_ns() // 1_000_000)
-            ch.send("ground.hello_ack", ack.model_dump(), reply_to=msg.msg_id)
+            ch.send("ground.hello_ack", ack.model_dump(exclude={"reason"}), reply_to=msg.msg_id)
             if self.recovery:
                 self.recovery.connected(node, ch)
 
@@ -176,10 +188,6 @@ class GroundServer:
                         node.sync, node.last_sync = state, now()
                         if self.recovery:
                             self.recovery.sync(node, ch, state)
-                elif frame.msg_type == "event.report" and "pongs" in frame.payload:
-                    node.peer_pongs = frame.payload["pongs"]
-                    node.peer_seq = frame.payload["stream_seq"]
-                    self.events.append(frame.payload["event_id"])
                 elif self.recovery:
                     await self.recovery.receive(node, ch, frame)
 
@@ -213,7 +221,7 @@ class GroundServer:
             return
 
         control = node.control
-        ch = Channel("ground", node.name, ws.send_text, self.log, stream=True)
+        ch = Channel("ground", node.name, ws.send_text, self.log, stream=True, legacy=control.legacy)
         old = node.stream
         ch.socket = ws
         node.stream = ch
@@ -245,7 +253,11 @@ class GroundServer:
                 return
             if not self.usable(node, msg, control):
                 return
-            data = Sample.model_validate(msg.payload)
+            try:
+                data = Sample.model_validate(msg.payload)
+            except ValidationError:
+                logging.warning("1001 INVALID_SCHEMA: agent.telemetry %s", msg.msg_id)
+                return
             if node.sample(control, ch, data):
                 self.on_sample(node, data)
 

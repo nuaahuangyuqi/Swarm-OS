@@ -21,6 +21,7 @@ class AgentConfig:
     comm_config: CommConfig
     tls_ca_cert: str | None = None
     local_frame_offset: LocalFrameOffset | None = None
+    device_type: str = "uav"
 
 
 def load_config(path: Path | str) -> AgentConfig:

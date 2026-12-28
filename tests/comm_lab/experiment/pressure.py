@@ -71,7 +71,7 @@ async def e21(directory):
         await send_urgent(a, good)
         await send_urgent(a, good.model_copy(update={"msg_id":uid("msg")}), "sequence")
         await send_urgent(a, urgent(a, ttl_ms=80, reason="test-queue"), "ttl")
-        await send_urgent(a, urgent(a,target_run_id=None), "run")
+        await send_urgent(a, urgent(a,target_run_id=R2), "run")
         bound = urgent(a)
         device = urgent(a,scope="DEVICE",target_run_id=None)
         current = a.control
@@ -185,7 +185,7 @@ async def stream_case(directory, a, b, pipe, direction, mode):
         a.control.send("test.resume", dict(context_epoch=a.epoch), run_id=RUN)
         await until(lambda: a.sync.control_state=="ACTIVE" and any(
             r[1]=="resumed" and r[3]==last for r in events(sink,start)))
-        await until(lambda: a.peer_seq > last)
+        await until(lambda: a.metrics[0] > last)
         held = True
     return dict(hold_until_resume=held, fresh=len(fresh), fresh_blocked=sum(not r[4] for r in fresh),
                 bare_blocked=sum(not r[5] for r in fresh), bare_missed=sum(r[5] for r in old),

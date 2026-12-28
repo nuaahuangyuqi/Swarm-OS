@@ -119,7 +119,7 @@ async def late_delivery(a, relay, directory):
             relay.delay_id = cmd.cmd_id
         late = a.control.calls.late
         pongs = a.control.pongs
-        peer = a.peer_pongs
+        peer = a.metrics[1]
         start = now()
         result = await a.request(cmd)
         elapsed = (now() - start) * 1000
@@ -134,7 +134,7 @@ async def late_delivery(a, relay, directory):
         assert at_return == int(mode == "ack") and final == int(mode != "queue")
         received = a.control.pongs - pongs
         if mode == "relay":
-            assert received >= 3 and a.peer_pongs > peer, "延迟注入影响了心跳"
+            assert received >= 3 and a.metrics[1] > peer, "延迟注入影响了心跳"
         rows.append(dict(mode=mode, cmd_id=cmd.cmd_id, outcome=result.outcome, pongs=received,
                          ms=round(elapsed, 2), at_return=at_return, final=final))
     assert len(relay.delays) == 1 and relay.delays[0] >= 1690
@@ -173,9 +173,13 @@ async def concurrent(nodes, directory):
 
 
 async def identity(g, a, directory):
-    async def refused(path, msg):
+    async def refused(path, msg, reason="AUTH_FAILED"):
         async with connect(g.url + path, proxy=None) as ws:
             await ws.send(msg.model_dump_json())
+            if path == "/ws/control":
+                reply = Envelope.model_validate_json(await asyncio.wait_for(ws.recv(), 1))
+                assert reply.msg_type == "ground.hello_ack" and reply.reply_to == msg.msg_id
+                assert reply.payload["accepted"] is False and reply.payload["reason"] == reason
             try:
                 await asyncio.wait_for(ws.recv(), 1)
             except ConnectionClosed as exc:
@@ -202,7 +206,7 @@ async def identity(g, a, directory):
     launch(g.url, a, directory)
     await until(lambda: a.fresh and a.boot != boot)
     assert not a.conflict and (await a.request(a.command())).outcome == "ACCEPTED"
-    await refused("/ws/control", hello(a.token, A, boot))
+    await refused("/ws/control", hello(a.token, A, boot), "DUPLICATE_AGENT_CONFLICT")
     assert a.conflict and "DUPLICATE_AGENT_CONFLICT" in g.events
     blocked = a.command()
     assert (await a.request(blocked)).outcome == "NOT_SENT"

@@ -32,13 +32,19 @@ def preflight(registry, agents, package_id, agent_ids, inputs=None, enu_origin=N
     if m.kind == "primitive":
         raise GroundError(1001, "原语须通过设备激活接口启用")
     installed = {name: {p["package_id"]: p for p in agents[name]["installed_packages"]} for name in agent_ids}
+    hashes = pkg.component_hashes.copy()
+    if m.components.ground and "ground" not in hashes:
+        raise GroundError(4002, "缺少地面组件")
     if m.components.agent:
         for name in agent_ids:
             item = installed[name].get(package_id)
             if not item or "agent" not in item["components"]:
                 raise GroundError(4002, "缺少端侧组件", agent_id=name)
-            if not pkg.matches(item):
+            digest = item.get("component_hashes", {}).get("agent")
+            if not pkg.matches(item) or hashes.get("agent", digest) != digest:
                 raise GroundError(4003, "版本或摘要不一致", agent_id=name)
+            # Ground 无端侧源码时，首台执行节点提供本次 Run 的参考摘要。
+            hashes["agent"] = digest
 
     raw = dict(inputs or {})
     raw.setdefault("spatial", dict(type="none", frame="LOCAL_ENU", points=[]))
@@ -58,11 +64,13 @@ def preflight(registry, agents, package_id, agent_ids, inputs=None, enu_origin=N
         except ValidationError as exc:
             raise GroundError(1002, "需要有效的 WGS84 原点") from exc
 
-    required = {tag for _, component in m.components if component for tag in component.required_capabilities}
+    # 仅集中式由地面组件代参与设备声明能力。其他模式按端侧组件核验。
+    component = m.components.ground if m.decision_mode == "centralized" else m.components.agent
+    required = set(component.required_capabilities) if component else set()
     suggestions = []
     for name in agent_ids:
         for tag in sorted(required.difference(agents[name]["effective_capabilities"])):
-            choices = [p for p in registry.providers(tag) if p.matches(installed[name].get(p.manifest.package_id, {}))]
+            choices = registry.providers(tag, installed[name])
             if not choices:
                 raise GroundError(3001, "缺少可用能力", agent_id=name, capability=tag)
             for choice in choices:
@@ -72,4 +80,4 @@ def preflight(registry, agents, package_id, agent_ids, inputs=None, enu_origin=N
                                         else "primitive.activate"))
     if suggestions:
         raise GroundError(3002, "需先启动服务或激活原语", suggested_actions=suggestions)
-    return parsed, origin
+    return parsed, origin, hashes

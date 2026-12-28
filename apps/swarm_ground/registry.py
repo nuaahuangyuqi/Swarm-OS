@@ -16,8 +16,10 @@ class Package:
                     manifest_hash=self.manifest_hash, component_hashes=self.component_hashes)
 
     def matches(self, item):
-        return (all(item.get(k) == v for k, v in self.identity().items() if k != "component_hashes")
-                and item.get("component_hashes", {}).get("agent") == self.component_hashes.get("agent"))
+        digest = item.get("component_hashes", {}).get("agent")
+        return (self.manifest.components.agent is not None and "agent" in item.get("components", [])
+                and bool(digest) and self.component_hashes.get("agent", digest) == digest
+                and all(item.get(k) == v for k, v in self.identity().items() if k != "component_hashes"))
 
 
 class PackageRegistry:
@@ -30,10 +32,11 @@ class PackageRegistry:
             self.packages[m.package_id] = Package(path.parent, m, compute_manifest_hash(m),
                                                   compute_component_hashes(path.parent, m))
 
-    def providers(self, capability):
+    def providers(self, capability, installed=None):
         return [p for p in self.packages.values() if p.manifest.kind in ("service", "primitive")
                 and p.manifest.components.agent
-                and capability in p.manifest.components.agent.provided_capabilities]
+                and capability in p.manifest.components.agent.provided_capabilities
+                and (installed is None or p.matches(installed.get(p.manifest.package_id, {})))]
 
     def valid_service(self, item):
         pkg = self.packages.get(item["package_id"])

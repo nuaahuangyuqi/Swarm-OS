@@ -1,9 +1,11 @@
 """独立模拟节点，控制连接重建时重新绑定 stream，单独断流只换 stream。"""
 import asyncio
+import logging
 from inspect import isawaitable
 import ssl
 import time
 
+from pydantic import ValidationError
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
@@ -23,7 +25,7 @@ class EmergencyTimeout(Exception):
 class AgentClient:
     def __init__(self, url, hello: Hello, *, execute, telemetry, config=CommConfig(),
                  ssl_context=None, on_trace=noop, on_message=noop, on_stream=noop,
-                 on_emergency=noop, supports_reason=True, schedule=None):
+                 on_emergency=noop, supports_reason=True, schedule=None, legacy=False):
         self.url = self.stream_url = url.rstrip("/")
         self.hello, self.name = hello, hello.agent_id
         self.state = State(**hello.model_dump(include=set(State.model_fields)))
@@ -31,7 +33,8 @@ class AgentClient:
         self.config, self.ssl_context = config, ssl_context
         self.trace, self.log = on_trace, on_message
         self.on_stream, self.on_emergency = on_stream, on_emergency
-        self.supports_reason = supports_reason
+        self.legacy = legacy
+        self.supports_reason = supports_reason and not legacy
         # M2 显式传入与调度处理器共享的 Schedule，旧 M4 客户端没有激活协议。
         self.schedule = schedule
         self.recovery = self.local = None
@@ -108,6 +111,8 @@ class AgentClient:
                             return
                         generated = time.monotonic()
                         data = self.next_sample()
+                        if self.legacy:
+                            data.pop("flight_health", None)
                         self.stamp(data, generated)
                         ch.send("agent.telemetry", data)
 
@@ -115,18 +120,25 @@ class AgentClient:
                         if self.local and msg.msg_type == "peer.msg":
                             return await self.local.deliver(msg)
                         if msg.msg_type != "control.stream":
-                            raise ValueError("下行帧类型错误")
+                            logging.warning("1001 INVALID_SCHEMA: unexpected stream frame")
+                            return
+                        usable = self.usable(msg)
+                        try:
+                            frame = Stream.model_validate(msg.payload)
+                        except ValidationError:
+                            logging.warning("1001 INVALID_SCHEMA: control.stream %s", msg.msg_id)
+                            return
                         run, epoch = self.context
                         if (not self.can_control(run)
-                                or msg.run_id != run or msg.payload["run_id"] != run
-                                or msg.payload.get("context_epoch") != epoch):
+                                or msg.run_id != run or frame.run_id != run
+                                or frame.context_epoch != epoch):
                             self.trace("stream.context_reject", msg.msg_id)
                             return
                         if self.stream_epoch != epoch:
                             self.stream_epoch, self.received_seq = epoch, 0
-                        if msg.payload["seq"] <= self.received_seq:
+                        if frame.seq <= self.received_seq:
                             return
-                        if not self.usable(msg):
+                        if not usable:
                             if self.holding_epoch != epoch:
                                 self.holding_epoch = epoch
                                 self.trace("hold",epoch,self.received_seq)
@@ -135,7 +147,6 @@ class AgentClient:
                         if self.holding_epoch == epoch:
                             self.trace("held",epoch,self.received_seq)
                             return
-                        frame = Stream.model_validate(msg.payload)
                         self.received_seq = frame.seq
 
                         self.on_stream(frame)
@@ -145,6 +156,17 @@ class AgentClient:
                     await serve(ch, ws.recv, receive, *jobs)
             except (ConnectionClosed, OSError, TimeoutError):
                 await asyncio.sleep(self.config.stream_retry_s)
+
+    def invalid_payload(self, ch, msg):
+        # 在创建控制任务之前拒绝，避免触发幂等记录、急停和撤权。
+        cmd_id = msg.payload.get("cmd_id")
+        if msg.msg_type in ("control.discrete", "control.emergency") and isinstance(cmd_id, str):
+            kind = "control.ack" if msg.msg_type == "control.discrete" else "control.emergency_ack"
+            ack = Ack(cmd_id=cmd_id, status="REJECTED", error_code=1001, message="INVALID_SCHEMA")
+            ch.send(kind, ack.wire(), reply_to=msg.msg_id, run_id=msg.run_id)
+        elif msg.msg_type == "run.start" and msg.run_id:
+            ch.send("run.start_ack", dict(run_id=msg.run_id, status="REJECTED", error_code=1001,
+                    context_epoch=self.context[1]), reply_to=msg.msg_id, run_id=msg.run_id)
 
     async def command(self, ch, msg, received):
         cmd = Command.model_validate(msg.payload)
@@ -220,6 +242,8 @@ class AgentClient:
                            reason="CONTEXT_EPOCH_MISMATCH")
             else:
                 ack = self.schedule.activate(active)
+            if self.legacy:
+                ack.pop("reason", None)
             ch.send("run.activate_ack", ack, reply_to=msg.msg_id, run_id=msg.run_id)
             if ack["status"] == "ACTIVATED" and self.sync:
                 self.sync()
@@ -239,7 +263,7 @@ class AgentClient:
                         state = self.recovery.snapshot() if self.recovery else self.state
                         self.hello = self.hello.model_copy(update=state.model_dump())
                     hello = Envelope(sender=self.name, target="ground", msg_type="agent.hello",
-                                     payload=self.hello.model_dump())
+                                     payload=self.hello.wire(legacy=self.legacy))
                     await ws.send(hello.model_dump_json())
                     response = Envelope.model_validate_json(await asyncio.wait_for(ws.recv(), 5))
                     if (response.sender, response.target, response.msg_type, response.reply_to) != (
@@ -247,6 +271,7 @@ class AgentClient:
                         raise ValueError("握手响应不匹配")
                     ack = Welcome.model_validate(response.payload)
                     if not ack.accepted:
+                        self.trace("hello_rejected", ack.reason)
                         return
                     if self.recovery:
                         self.recovery.trace("welcome", ack.ground_boot_id, ack.reconcile_action, ack.expected_run_id)
@@ -255,17 +280,15 @@ class AgentClient:
                             raise ValueError("运行上下文不匹配")
                     self.hello.last_ground_boot_id = ack.ground_boot_id
                     retry = 0
-                    self.control = ch = Channel(self.name, "ground", ws.send, self.log)
+                    self.control = ch = Channel(self.name, "ground", ws.send, self.log, on_invalid=self.invalid_payload)
                     gate = EmergencyGate(ack.link_session_id, self.hello.agent_boot_id)
 
                     def sync():
                         self.state_seq += 1
                         state = self.recovery.snapshot() if self.recovery else self.state
-                        if state.context_epoch == self.holding_epoch:
+                        if not self.schedule and state.context_epoch == self.holding_epoch:
                             state = state.model_copy(update={"control_state":"HOLDING"})
                         ch.send("agent.state_sync", dict(**state.model_dump(), state_seq=self.state_seq))
-                        ch.send("event.report", {"event_id": uid("evt"), "pongs": ch.pongs,
-                                                "stream_seq": self.received_seq})
 
                     self.sync = sync
                     if self.recovery:
@@ -286,6 +309,9 @@ class AgentClient:
 
                     async with asyncio.TaskGroup() as jobs:
                         async def receive(msg):
+                            if msg.msg_type in ("run.running", "control.stream"):
+                                logging.warning("忽略当前控制通道未处理的帧 %s", msg.msg_type)
+                                return
                             if msg.msg_type == "control.emergency":
                                 jobs.create_task(self.emergency(ch, gate, msg, time.monotonic()))
                             elif msg.msg_type == "control.discrete":
