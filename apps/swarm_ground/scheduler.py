@@ -310,6 +310,12 @@ class RunScheduler:
                 service.instances[name].status = "FAILED"
                 self.finish(service, "FAILED")
 
+    def participant(self, run, name, status, reason=None):
+        item = run.participants[name]
+        if item.status != status:
+            item.status = status
+            self.local.participant(run.run_id, name, status, reason)
+
     def observe(self, node, state):
         self.check_services(node.name)
         run = self.current_main_run
@@ -321,10 +327,10 @@ class RunScheduler:
                 item.status = "STOPPED"
             return
         if state.active_run_id == run.run_id and state.control_state in ("ACTIVE", "HOLDING"):
-            run.participants[node.name].status = state.control_state
+            self.participant(run, node.name, state.control_state)
         elif state.control_state == "DETACHED" or (run.status == "RUNNING" and not state.active_run_id
                                                   and (not item or item.status != "SUCCEEDED")):
-            run.participants[node.name].status = "DETACHED"
+            self.participant(run, node.name, "DETACHED")
         if item and item.status == "LOST":
             match = next((i for i in state.running_instances if i["run_id"] == run.run_id), None)
             item.status = match["status"] if match else "FAILED"
@@ -337,7 +343,7 @@ class RunScheduler:
             participant.silent_duration_ms = int(1000 * max(0, now - self.link.last_seen[name]))
             if participant.silent_duration_ms > 5000:
                 participant.has_data_gap = run.has_data_gap = True
-                participant.status = "LOST"
+                self.participant(run, name, "LOST", "LINK_LOST")
                 item = run.instances.get(name)
                 if item and item.status in ("STARTING", "RUNNING"):
                     item.status = "LOST"

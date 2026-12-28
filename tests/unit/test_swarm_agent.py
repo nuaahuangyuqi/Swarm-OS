@@ -10,18 +10,18 @@ from swarm_agent.daemon import AgentDaemon
 from swarm_common import Command, Stream, uid
 
 CONFIG = Path(__file__).resolve().parents[2] / "configs/agent.example.yaml"
-BASIC = "pkg.builtin.basic_motion"
+WAYPOINT = "pkg.builtin.waypoint"
 
 
-def command(agent, action, **params):
+def command(agent, action, capability="control.basic", **params):
     return Command(run_id="r", context_epoch=agent.epoch, cmd_seq=1, cmd_id=uid("cmd"),
-                   capability="control.basic", action=action, params=params, timestamp_ms=0)
+                   capability=capability, action=action, params=params, timestamp_ms=0)
 
 
 async def flying():
     agent = AgentDaemon(load_config(CONFIG))
     await agent.adapter.connect()
-    await agent.store.activate(BASIC, "control.basic")
+    await agent.store.activate(WAYPOINT, "control.l2_waypoint")
     agent.motion.notify = lambda *_: None
     agent.motion.clear_holding = lambda *_: True
     await agent.start(dict(run_id="r", kind="main_task", component_role=None,
@@ -36,15 +36,18 @@ async def flying():
 def test_packages_and_activation(tmp_path):
     config = load_config(CONFIG)
     clone = tmp_path / "copy"
-    shutil.copytree(config.builtin_primitives_dir / "basic_motion", clone)
+    shutil.copytree(config.builtin_primitives_dir / "waypoint", clone)
     manifest = clone / "manifest.yaml"
-    manifest.write_text(manifest.read_text().replace(BASIC, "pkg.test.conflict"))
+    manifest.write_text(manifest.read_text().replace(WAYPOINT, "pkg.test.conflict").replace("control.l2_waypoint", "control.basic"))
     config.packages_dir = tmp_path
     agent = AgentDaemon(config)
     assert len(agent.store.installed) == 2
     assert all(s.manifest_hash.startswith("sha256:") and "agent" in s.component_hashes
                for s in agent.store.installed)
-    asyncio.run(agent.store.activate(BASIC, "control.basic"))
+    asyncio.run(agent.store.activate(WAYPOINT, "control.l2_waypoint"))
+    with pytest.raises(ValueError):
+        asyncio.run(agent.store.activate("pkg.test.conflict", "control.basic", False))
+    assert "control.basic" in agent.store.effective()
     with pytest.raises(ValueError, match="多个"):
         asyncio.run(agent.store.activate("pkg.test.conflict", "control.basic"))
 
@@ -53,12 +56,14 @@ def test_primitives_locked_and_watchdog():
     async def scenario():
         agent = await flying()
         motion = agent.motion
-        request = dict(package_id=BASIC, version="1.0.0", capability="control.basic", enabled=False)
+        request = dict(package_id=WAYPOINT, version="1.0.0", capability="control.l2_waypoint", enabled=False)
         assert (await agent.primitive(request))["error_code"] == 5001
         first = motion.motion_token
         assert agent.adapter.last_token == first
-        assert (await motion.discrete(command(agent, "goto_enu", x_e_m=5, y_n_m=1, z_up_m=3))).status == "ACCEPTED"
-        assert not await motion.execute("land", {}, first)
+        assert (await motion.discrete(command(agent, "goto_enu"))).error_code == 1001
+        goto = command(agent, "goto", "control.l2_waypoint", x_e_m=5, y_n_m=1, z_up_m=3)
+        assert (await motion.discrete(goto)).status == "ACCEPTED"
+        assert not await motion.execute_basic("land", {}, first)
         assert agent.adapter.sample("x", 1).enu_pose["x_e_m"] == 5
         await motion.watchdog(2)
         assert motion.state == "ACTIVE"
@@ -85,7 +90,7 @@ def test_blocking_plugin_timeout():
     async def scenario():
         agent = await flying()
         motion = agent.motion
-        plugin = agent.store.plugins[BASIC]
+        plugin = agent.store.plugins[WAYPOINT]
 
         def block(cmd, token, ctx):
             time.sleep(0.45)
@@ -93,7 +98,7 @@ def test_blocking_plugin_timeout():
 
         plugin.start = block
         start = time.monotonic()
-        running = asyncio.create_task(motion.discrete(command(agent, "land")))
+        running = asyncio.create_task(motion.discrete(command(agent, "goto", "control.l2_waypoint")))
         await asyncio.sleep(0.05)
         assert time.monotonic() - start < 0.2 and not running.done()
         assert (await running).error_code == 5003
@@ -218,3 +223,142 @@ def test_protection_failure_releases(case, monkeypatch):
         assert motion.resume("r", 2) == 6001
 
     asyncio.run(scenario())
+
+
+def test_ledger_scope_and_fingerprint():
+    from unittest.mock import AsyncMock
+    from swarm_comm.rpc import Ledger
+    from swarm_common import Ack
+
+    async def scenario():
+        agent = await flying()
+        ledger = Ledger()
+        cmd = command(agent, "arm")
+        execute = AsyncMock(return_value=Ack(cmd_id=cmd.cmd_id, status="ACCEPTED"))
+
+        async def dispatch(**updates):
+            return await ledger.dispatch("ground", "agt-01", cmd.model_copy(update=updates),
+                                         time.monotonic(), execute)
+
+        ack = await dispatch()
+        assert await dispatch(cmd_seq=99, timestamp_ms=1, ttl_ms=42, context_epoch=7) == ack
+        assert (await dispatch(params={"x": 1})).error_code == 1001
+        assert (await dispatch(cmd_id=uid("cmd"))).reason == "STALE_SEQUENCE"
+        assert (await dispatch(run_id="other")).status == "ACCEPTED"
+        assert execute.await_count == 2
+
+    asyncio.run(scenario())
+
+
+def test_managed_primitive_and_stream(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    async def scenario():
+        agent = await flying()
+        motion, plugin = agent.motion, agent.store.plugins[WAYPOINT]
+        await asyncio.sleep(0)
+        statuses = []
+        motion.on_status = lambda status, local: statuses.append(status.status)
+        motion.notify = Mock()
+        velocity = Mock()
+        velocity.on_stream.return_value = True
+        sub = Mock(start=AsyncMock(return_value=True), cancel=AsyncMock())
+        providers = {plugin.capability: plugin, "control.l1_velocity": velocity, "control.sub": sub}
+        monkeypatch.setattr(agent.store, "provider", providers.get)
+        stream = Stream(context_epoch=agent.epoch, run_id="r", seq=1, mode="velocity",
+                        frame="ENU", payload={}, timestamp_ms=0)
+        assert motion.stream(stream)
+        velocity.on_stream.assert_called_once_with(stream, motion.motion_token, motion)
+        gate = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def worker(token, ctx):
+            try:
+                await gate.wait()
+                raise RuntimeError("test failure")
+            finally:
+                cancelled.set()
+
+        async def start(cmd, token, ctx):
+            assert ctx.is_valid(token) and ctx.get_telemetry().in_air
+            assert await ctx.call_primitive("control.sub", "start", {}, token)
+            assert await ctx.execute_basic("hold", {}, token)
+            assert ctx.send_stream("velocity", "ENU", {}, token)
+            ctx.spawn(token, worker(token, ctx))
+            return True
+
+        plugin.start = start
+        action = command(agent, "goto", plugin.capability)
+        assert (await motion.discrete(action)).status == "ACCEPTED"
+        token = motion.motion_token
+        await asyncio.sleep(0)
+        assert (await motion.discrete(command(agent, "hold"))).status == "ACCEPTED"
+        await cancelled.wait()
+        assert not motion.is_valid(token) and not motion.send_stream("velocity", "ENU", {}, token)
+        assert not await motion.execute_basic("land", {}, token)
+        assert not await motion.call_primitive("control.sub", "start", {}, token)
+        motion.finish(token, "FAILED")
+        await asyncio.sleep(0)
+        assert statuses == ["CANCELLED", "SUCCEEDED"]
+        assert (await motion.discrete(command(agent, "goto", plugin.capability))).status == "ACCEPTED"
+        gate.set()
+        while motion.state == "ACTIVE":
+            await asyncio.sleep(0)
+        assert statuses[-1] == "FAILED" and motion.state == "HOLDING"
+        motion.notify.assert_called_with("PRIMITIVE_FAILED", "ERROR")
+
+    asyncio.run(asyncio.wait_for(scenario(), 2))
+
+
+def test_flight_phase_and_managed_completion(monkeypatch):
+    from swarm_common import FlightHealth
+
+    async def scenario():
+        agent = await flying()
+        await asyncio.sleep(0)
+        motion = agent.motion
+        reports = asyncio.Queue()
+        motion.on_status = lambda status, local: reports.put_nowait(status)
+        health = FlightHealth(flight_phase="taking_off")
+        sample = agent.adapter.sample
+
+        def telemetry(session, seq):
+            return sample(session, seq).model_copy(update={"flight_health": health})
+
+        monkeypatch.setattr(agent.adapter, "sample", telemetry)
+        for action, phase, final in (("takeoff", "taking_off", "airborne"), ("land", "landing", "ground")):
+            health.flight_phase = phase
+            cmd = command(agent, action)
+            assert (await motion.discrete(cmd)).status == "ACCEPTED"
+            await asyncio.sleep(0.04)
+            assert reports.empty()
+            health.flight_phase = final
+            assert (await reports.get()).status == "SUCCEEDED"
+        health.failsafe = True
+        await motion.discrete(command(agent, "takeoff"))
+        assert (await reports.get()).status == "FAILED"
+        health.failsafe = False
+        plugin = agent.store.plugins[WAYPOINT]
+
+        async def start(cmd, token, ctx):
+            async def work():
+                await asyncio.sleep(0)
+                if cmd.action == "explicit":
+                    ctx.finish(token, "FAILED", "unreachable")
+                    ctx.finish(token, "SUCCEEDED")
+            ctx.spawn(token, work())
+            return True
+
+        plugin.start = start
+        for action, expected in (("explicit", "FAILED"), ("implicit", "SUCCEEDED")):
+            cmd = command(agent, action, plugin.capability)
+            assert (await motion.discrete(cmd)).status == "ACCEPTED"
+            status = await reports.get()
+            assert status.cmd_id == cmd.cmd_id and status.status == expected
+        await motion.discrete(command(agent, "implicit", plugin.capability))
+        agent.schedule.revoke("r")
+        assert (await reports.get()).status == "CANCELLED"
+        await asyncio.sleep(0)
+        assert reports.empty()
+
+    asyncio.run(asyncio.wait_for(scenario(), 2))

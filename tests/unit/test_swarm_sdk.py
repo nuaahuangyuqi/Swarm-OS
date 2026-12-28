@@ -109,3 +109,129 @@ def test_wait_disconnect(monkeypatch):
                 assert sdk.is_stopping
 
     asyncio.run(asyncio.wait_for(scenario(), 2))
+
+
+def test_wait_results_and_lru(monkeypatch):
+    from swarm_common.models import ControlStatus
+
+    async def scenario():
+        a, b = "agt-01", "agt-02"
+        local = LocalHost("ground", None, None, None)
+        local.url = "unused"
+        for key, value in local.issue("run", "ground").items():
+            monkeypatch.setenv(key, value)
+        sdk = SwarmSDK(False)
+        control = sdk.control
+
+        def update(key, status, sender=a):
+            control.update(sender, ControlStatus(run_id="run", cmd_id=key, status=status, updated_at_ms=1))
+
+        async def accept(kind, body, response, *, target):
+            if body["action"] == "arm":
+                update(body["cmd_id"], "SUCCEEDED")
+            return dict(cmd_id=body["cmd_id"], outcome="ACCEPTED")
+
+        sdk._send = accept
+        first = (await sdk.uav(a).land()).cmd_id
+        other = (await sdk.uav(b).land()).cmd_id
+        waiting = [asyncio.create_task(control.wait_done(first)) for _ in range(2)]
+        assert (await control.wait_done(first, timeout=0.001)).wait_reason == "WAIT_TIMEOUT"
+        update(first, "FAILED", b)
+        update(first, "RUNNING")
+        assert all(not task.done() for task in waiting)
+        unrelated = asyncio.create_task(control.wait_done(other))
+        control.participant(a, "LOST")
+        assert all(r.wait_reason == "DEVICE_LOST" and r.status == "UNKNOWN" for r in await asyncio.gather(*waiting))
+        assert not unrelated.done()
+        control.participant(b, "DETACHED")
+        assert (await unrelated).wait_reason == "DEVICE_DETACHED"
+        control.participant(a, "ACTIVE")
+        waiting = [asyncio.create_task(control.wait_done(first)) for _ in range(2)]
+        await asyncio.sleep(0)
+        update(first, "FAILED")
+        update(first, "RUNNING")
+        update(first, "SUCCEEDED")
+        control.participant(a, "DETACHED")
+        results = await asyncio.gather(*waiting)
+        assert results[0] == results[1] == await control.wait_done(first)
+        assert results[0].status == "FAILED" and results[0].action_finished and not results[0].succeeded
+        control.participant(a, "ACTIVE")
+        ids = [(await sdk.uav(a).arm()).cmd_id for _ in range(255)]
+        assert (await control.wait_done(first)).status == "FAILED"
+        await sdk.uav(a).arm()
+        assert len(control.finished) == 256 and first in control.finished
+        update(ids[0], "RUNNING")
+        update(ids[0], "FAILED")
+        result = await control.wait_done(ids[0])
+        assert result.wait_reason == "UNKNOWN_CMD_ID" and result.status == "UNKNOWN"
+        assert (await control.wait_done(ids[-1])).succeeded
+
+    asyncio.run(asyncio.wait_for(scenario(), 2))
+
+
+def test_stop_and_connection_loss(monkeypatch):
+    import signal
+    import pytest
+
+    async def scenario():
+        local = LocalHost("agt-01", None, lambda *_: None, lambda *_: None)
+
+        async def accept(msg):
+            await local.control_result(msg, "ACCEPTED")
+
+        local.on_control = accept
+        async with local.listen():
+            for mode in ("stop", "signal", "disconnect"):
+                for key, value in local.issue(mode, "agent").items():
+                    monkeypatch.setenv(key, value)
+                async with SwarmSDK(False) as sdk:
+                    assert await sdk.sleep(0)
+                    key = (await sdk.uav().arm()).cmd_id
+                    tasks = [asyncio.create_task(coro) for coro in (
+                        sdk.sleep(10), sdk.wait_activated(), sdk.events.get(),
+                        sdk.control.wait_done(key), sdk.control.wait_done(key))]
+                    await asyncio.sleep(0.01)
+                    if mode == "disconnect":
+                        await local.clients[mode].close()
+                        for task in tasks:
+                            with pytest.raises(ConnectionError):
+                                await task
+                        with pytest.raises(ConnectionError):
+                            await sdk.uav().hold()
+                    else:
+                        if mode == "signal":
+                            signal.raise_signal(signal.SIGTERM)
+                        else:
+                            sdk.stop_event.set()
+                        sleep, activated, event, *results = await asyncio.gather(*tasks)
+                        assert not sleep and not activated and event is None
+                        assert all(r.wait_reason == "SDK_STOPPING" and r.status == "UNKNOWN" for r in results)
+                    assert sdk.is_stopping
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+def test_capability_lost_isolates_closed_client(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+    from websockets.exceptions import ConnectionClosed
+    from swarm_common.models import SystemEvent
+
+    async def scenario():
+        lost = Mock()
+        local = LocalHost("agt-01", None, lost, lambda *_: None)
+        async with local.listen():
+            local.clients["closed"] = AsyncMock()
+            local.clients["closed"].send.side_effect = ConnectionClosed(None, None)
+            for key, value in local.issue("main", "agent").items():
+                monkeypatch.setenv(key, value)
+            async with SwarmSDK(False) as sdk:
+                for key, value in local.issue("service", "agent", kind="service").items():
+                    monkeypatch.setenv(key, value)
+                async with SwarmSDK(False) as service:
+                    await service.publish_capability("vision.target", {})
+                event = await sdk.events.get()
+                assert sdk.events.maxsize > 0 and isinstance(event, SystemEvent)
+                assert event.code == "CAPABILITY_LOST" and event.detail == {"tags": ["vision.target"]}
+                lost.assert_called_once_with("service", ["vision.target"])
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))

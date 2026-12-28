@@ -5,10 +5,14 @@ import time
 from time import monotonic
 
 from swarm_common import Ack, Command, Stream
+from swarm_common.models import ControlStatus
 from swarm_comm.client import EmergencyTimeout
 
 from .adapters.base import DeviceAdapter, ExecResult
 from .packages import PackageStore, invoke
+
+
+BASIC = {"arm", "disarm", "takeoff", "land", "hold"}
 
 
 class MotionArbitrator:
@@ -19,9 +23,17 @@ class MotionArbitrator:
         self.notify = notify
         self.epoch = 1
         self.state = "IDLE"
-        self.source = self.plugin = self.last_stream = None
+        self.source = self.stream_plugin = self.last_stream = None
         self.motion_token = 0
         self.cancellations = set()
+        self.tasks = set()
+        self.plugins = []
+        self.current = None
+        self.local = False
+        self.on_status = None
+        self.on_state = None
+        self.starting = False
+        self.early_finish = None
         self.hold_feedback = None
         self.clear_holding = None
         self.link_lost = False
@@ -30,9 +42,14 @@ class MotionArbitrator:
     def grant(self):
         self.disconnected_since = None
         self.epoch += 1
-        self.state = "ACTIVE"
+        self._state("ACTIVE", self.schedule.active)
         self.adapter.takeover_seen = False
         self.hold_feedback = None
+
+    def _state(self, state, run, reason=None):
+        self.state = state
+        if self.on_state and run:
+            self.on_state(run, state, reason)
 
     async def _cancel(self, plugin):
         try:
@@ -41,13 +58,19 @@ class MotionArbitrator:
             logging.exception("原语取消失败，旧令牌已失效")
 
     def _interrupt(self):
+        if self.current and not self.starting:
+            self._report("CANCELLED")
+        self.current = self.early_finish = None
+        self.starting = False
         self.motion_token += 1
+        self._cancel_tasks()
         self.adapter.cancel_motion()
-        if self.plugin is not None:
-            task = asyncio.create_task(self._cancel(self.plugin))
+        for plugin in self.plugins:
+            task = asyncio.create_task(self._cancel(plugin))
             self.cancellations.add(task)
             task.add_done_callback(self.cancellations.discard)
-        self.source = self.plugin = self.last_stream = None
+        self.plugins.clear()
+        self.source = self.stream_plugin = self.last_stream = None
         return self.motion_token
 
     def revoked(self, run_id):
@@ -59,7 +82,7 @@ class MotionArbitrator:
     def detach(self, reason):
         run = self.schedule.active
         self.schedule.revoke(run)
-        self.state = "DETACHED"
+        self._state("DETACHED", run, reason)
         self.notify(reason, "CRITICAL", run)
 
     def check(self, run, epoch):
@@ -85,66 +108,223 @@ class MotionArbitrator:
         if (self.link_lost or not self.adapter.armed or not self.adapter.in_safe_hold
                 or self.hold_feedback != "CONFIRMED"):
             return 2003
-        self.state = "ACTIVE"
+        self._state("ACTIVE", self.schedule.active)
         self.clear_holding(run, epoch)
         return None
 
-    async def execute(self, action, params, motion_token):
-        # 插件只能在当前根动作的授权下调用下层动作。
-        if motion_token != self.motion_token or self.check(self.schedule.active, self.epoch):
-            return ExecResult(False, 6001, "动作令牌或授权已失效")
-        return await self.adapter.execute(action, params, motion_token)
+    def is_valid(self, motion_token):
+        return (motion_token == self.motion_token and self.source is not None
+                and self.check(self.schedule.active, self.epoch) is None)
 
-    async def discrete(self, cmd: Command):
+    def get_telemetry(self):
+        return self.adapter.sample("motion", 1)
+
+    def _cancel_tasks(self):
+        for task in self.tasks:
+            if task is not asyncio.current_task():
+                task.cancel()
+        self.tasks.clear()
+
+    def spawn(self, motion_token, coro):
+        task = asyncio.ensure_future(coro)
+        if not self.is_valid(motion_token):
+            task.cancel()
+            return
+        self.tasks.add(task)
+        task.add_done_callback(lambda done: self._completed(motion_token, done))
+
+    def _completed(self, token, task):
+        self.tasks.discard(task)
+        if task.cancelled():
+            return
+        error = task.exception()
+        if token != self.motion_token or self.source is None:
+            return
+        if error:
+            logging.error("托管动作失败", exc_info=error)
+            if self.current:
+                self._report("FAILED", str(error), 5003)
+                self.current = None
+            self._protect()
+        elif not self.tasks and not self.starting and self.current:
+            self.finish(token, "SUCCEEDED")
+
+    def _protect(self):
+        token = self.begin_hold("PRIMITIVE_FAILED")
+        task = asyncio.create_task(self.confirm_hold(token))
+        self.cancellations.add(task)
+        task.add_done_callback(self.cancellations.discard)
+
+    def _report(self, status, message="", code=None):
+        cmd = self.current
+        if self.on_status:
+            self.on_status(ControlStatus(run_id=cmd.run_id, cmd_id=cmd.cmd_id, status=status,
+                                         error_code=code, message=message,
+                                         updated_at_ms=time.time_ns() // 1_000_000), self.local)
+
+    def finish(self, motion_token, status, message=""):
+        if status not in ("SUCCEEDED", "FAILED"):
+            raise ValueError("原语终态无效")
+        if motion_token != self.motion_token or not self.current:
+            return
+        if self.starting:
+            self.early_finish = self.early_finish or (status, message)
+            return
+        self._report(status, message, 2003 if status == "FAILED" else None)
+        if status == "FAILED":
+            self.adapter.cancel_motion()
+        self.current = self.source = None
+        self._cancel_tasks()
+
+    async def execute_basic(self, action, params, motion_token):
+        if (action not in BASIC or "control.basic" not in self.adapter.hardware_capabilities
+                or not self.is_valid(motion_token)):
+            return False
+        result = await self.adapter.execute(action, params, motion_token)
+        return self.is_valid(motion_token) and result.accepted
+
+    async def call_primitive(self, capability, action, params, motion_token):
+        if not self.is_valid(motion_token) or not self.current:
+            return False
+        plugin = self.store.provider(capability)
+        if plugin is None or plugin is self.store.provider(self.current.capability):
+            return False
+        if plugin not in self.plugins:
+            self.plugins.append(plugin)
+        cmd = self.current.model_copy(update=dict(capability=capability, action=action, params=params))
+        result = await invoke(plugin.start, cmd, motion_token, self)
+        return self.is_valid(motion_token) and bool(result)
+
+    def send_stream(self, mode, frame, payload, motion_token):
+        if not self.is_valid(motion_token):
+            return False
+        stream = Stream(mode=mode, frame=frame, payload=payload, run_id=self.schedule.active,
+                        seq=1, context_epoch=self.epoch, timestamp_ms=time.time_ns() // 1_000_000)
+        return self._route(stream, motion_token)
+
+    async def discrete(self, cmd: Command, *, local=False):
         if cmd.capability == "control.basic" and cmd.action == "resume":
             code = self.resume(cmd.run_id, cmd.context_epoch)
+            if not code:
+                self.current, self.local = cmd, local
+                self.finish(self.motion_token, "SUCCEEDED")
         else:
             code = self.check(cmd.run_id, cmd.context_epoch)
             if not code:
-                result = await self._start(cmd)
+                result = await self._start(cmd, local)
                 return Ack(cmd_id=cmd.cmd_id, status="ACCEPTED" if result.accepted else "REJECTED",
                            error_code=result.error_code, message=result.message)
         return Ack(cmd_id=cmd.cmd_id, status="REJECTED" if code else "ACCEPTED", error_code=code,
                    reason="CONTEXT_EPOCH_MISMATCH" if code == 6005 else None)
 
-    async def _start(self, cmd) -> ExecResult:
-        plugin = self.store.provider(cmd.capability)
-        if plugin is None:
+    async def _start(self, cmd, local) -> ExecResult:
+        basic = cmd.capability == "control.basic"
+        if basic and cmd.action not in BASIC:
+            return ExecResult(False, 1001, "未知基础动作")
+        plugin = None if basic else self.store.provider(cmd.capability)
+        if (basic and cmd.capability not in self.adapter.hardware_capabilities) or (not basic and plugin is None):
             return ExecResult(False, 3001, "能力未启用")
         token = self._interrupt()
         if self.cancellations:
             await asyncio.wait(self.cancellations)
         if token != self.motion_token or self.check(cmd.run_id, cmd.context_epoch):
             return ExecResult(False, 6001, "授权已失效")
-        self.source, self.plugin = f"{cmd.capability}:{cmd.action}", plugin
+        self.source = f"{cmd.capability}:{cmd.action}"
+        self.current, self.local, self.starting = cmd, local, True
         try:
-            result = await invoke(plugin.start, cmd, token, self)
+            if basic:
+                result = await self.adapter.execute(cmd.action, cmd.params, token)
+            else:
+                self.plugins.append(plugin)
+                result = await invoke(plugin.start, cmd, token, self)
         except Exception:
-            logging.exception("原语执行失败 %s", cmd.capability)
+            logging.exception("动作启动失败 %s", cmd.capability)
             if token == self.motion_token:
                 await self.hold("PRIMITIVE_FAILED")
-            return ExecResult(False, 5003, "原语执行失败")
+            return ExecResult(False, 5003, "动作启动失败")
         if token != self.motion_token:
             return ExecResult(False, 6001, "动作已被抢占")
+        if not self.is_valid(token):
+            self._interrupt()
+            return ExecResult(False, 6001, "动作授权已失效")
         if isinstance(result, bool):
             result = ExecResult(result, None if result else 2003)
         if not isinstance(result, ExecResult):
-            self._interrupt()
-            return ExecResult(False, 5003, "原语返回类型无效")
+            result = ExecResult(False, 5003, "原语返回类型无效")
         if not result.accepted:
             self._interrupt()
+            return result
+        self.starting = False
+        if basic:
+            self.spawn(token, self._monitor(cmd, token))
+        elif self.early_finish:
+            self.finish(token, *self.early_finish)
+        elif not self.tasks:
+            self.finish(token, "SUCCEEDED")
         return result
 
+    async def _monitor(self, cmd, token):
+        action, params = cmd.action, cmd.params
+        height = params.get("alt_rel_m", params.get("altitude_rel_m", params.get("altitude_m", 2)))
+        deadline = monotonic() + (60 if action in ("takeoff", "land") else 1)
+        while self.is_valid(token):
+            sample = self.get_telemetry()
+            health = sample.flight_health
+            phase = health.flight_phase if health else None
+            if health and health.failsafe:
+                self.finish(token, "FAILED", "飞控保护已触发")
+                return
+            if action == "takeoff":
+                done = (sample.in_air and (not phase or phase == "airborne")
+                        and abs(sample.rel_alt_m - height) <= 0.1)
+            elif action == "land":
+                done = (not sample.in_air and (not phase or phase == "ground")
+                        and (not health or health.landed is not False) and abs(sample.rel_alt_m) <= 0.1)
+            elif action == "hold":
+                done = self.adapter.in_safe_hold
+            else:
+                done = sample.armed == (action == "arm")
+            if done:
+                self.finish(token, "SUCCEEDED")
+                return
+            if monotonic() >= deadline:
+                self.finish(token, "FAILED", "动作确认超时")
+                return
+            await asyncio.sleep(0.02)
+        if token == self.motion_token and self.current:
+            self._interrupt()
+
+    def _route(self, frame, token):
+        if frame.mode == "position" and frame.frame != "ENU":
+            return False
+        tag = {"velocity": "control.l1_velocity", "position": "control.l1_position",
+               "l0_raw": "control.l0_attitude" if "q_wxyz" in frame.payload else "control.l0_rate_thrust"}[frame.mode]
+        plugin = self.store.provider(tag)
+        # 同一个 L1 插件经 ctx 下发同模式输出时直达底层，避免递归。
+        if plugin and plugin is not self.stream_plugin:
+            if plugin not in self.plugins:
+                self.plugins.append(plugin)
+            previous, self.stream_plugin = self.stream_plugin, plugin
+            try:
+                return plugin.on_stream(frame, token, self)
+            finally:
+                self.stream_plugin = previous
+        return self.adapter.send_stream(frame)
+
     def stream(self, frame: Stream):
-        if self.check(frame.run_id, frame.context_epoch):
+        if self.check(frame.run_id, frame.context_epoch) or (frame.mode == "position" and frame.frame != "ENU"):
             return False
         source = f"stream:{frame.mode}"
         if self.source != source:
             self._interrupt()
             self.source = source
         try:
-            accepted = self.adapter.send_stream(frame)
+            accepted = self._route(frame, self.motion_token)
         except (KeyError, ValueError, TypeError):
+            return False
+        except Exception:
+            logging.exception("流原语执行失败")
+            self._protect()
             return False
         if accepted:
             self.last_stream = monotonic()
@@ -157,7 +337,7 @@ class MotionArbitrator:
     def begin_hold(self, reason):
         # 进程退出回调中同步封锁旧动作，再异步等待设备确认。
         token = self._interrupt()
-        self.state = "HOLDING"
+        self._state("HOLDING", self.schedule.active, reason)
         self.hold_feedback = "SENT"
         self.notify(reason, "ERROR" if reason == "PRIMITIVE_FAILED" else "WARN")
         return token
@@ -224,7 +404,7 @@ class MotionArbitrator:
         if not self.schedule.revoke(run):
             self._interrupt()
             self.adapter.release_control()
-        self.state = "DETACHED"
+        self._state("DETACHED", run, "EMERGENCY_TRIGGERED")
         self.notify("EMERGENCY_TRIGGERED", "CRITICAL", run,
                     dict(cmd_id=request.cmd_id, revoke_ms=(time.monotonic_ns() - started) / 1e6))
         action = self.adapter.emergency_land if request.action == "land" else self.adapter.emergency_hold

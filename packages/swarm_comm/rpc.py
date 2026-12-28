@@ -1,5 +1,6 @@
 """离散请求的配对、断开清理与执行端幂等。"""
 import asyncio
+import json
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -82,21 +83,23 @@ def reject(cmd, code, reason=None):
 
 
 class Ledger:
-    """单个 Agent、单个 Run。检查与占用水位之间没有 await。"""
+    """单个 Agent，按 Run 隔离。检查与占用水位之间没有 await。"""
     def __init__(self):
         self.active = {}
         self.cache = OrderedDict()
         self.watermark = {}
 
     async def dispatch(self, sender, target, cmd: Command, received, execute):
-        key = cmd.cmd_id
+        key = cmd.run_id, cmd.cmd_id
+        # 固化参数，避免插件修改字典后改写历史指纹；区分 JSON 的 true 与 1。
+        fingerprint = (cmd.run_id, cmd.capability, cmd.action, json.dumps(cmd.params, sort_keys=True))
         if key in self.active:
             original, future = self.active[key]
-            return await asyncio.shield(future) if cmd == original else reject(cmd, 1001)
+            return await asyncio.shield(future) if fingerprint == original else reject(cmd, 1001)
         if key in self.cache:
             original, ack = self.cache[key]
             self.cache.move_to_end(key)
-            return ack if cmd == original else reject(cmd, 1001)
+            return ack if fingerprint == original else reject(cmd, 1001)
         scope = cmd.run_id, sender, target
         if cmd.cmd_seq <= self.watermark.get(scope, 0):
             return reject(cmd, 6005, "STALE_SEQUENCE")
@@ -104,10 +107,10 @@ class Ledger:
             return reject(cmd, 6005, "TTL_EXPIRED")
         self.watermark[scope] = cmd.cmd_seq
         future = asyncio.get_running_loop().create_future()
-        self.active[key] = cmd, future
+        self.active[key] = fingerprint, future
         try:
             ack = await execute(cmd)
-            self.cache[key] = cmd, ack
+            self.cache[key] = fingerprint, ack
             if len(self.cache) > 128:
                 self.cache.popitem(last=False)
             future.set_result(ack)

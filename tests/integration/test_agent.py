@@ -261,11 +261,12 @@ def test_disconnect_and_takeover():
 def test_service_crash_and_explicit_resume():
     async def scenario():
         async with lab() as (g, a):
-            toggle = dict(package_id="pkg.builtin.basic_motion", capability="control.basic", version="1.0.0")
+            toggle = dict(package_id="pkg.builtin.waypoint", capability="control.l2_waypoint", version="1.0.0")
             off = await g.call("primitive.activate", None, **toggle, enabled=False)
-            assert "control.basic" not in off["effective_capabilities"]
+            assert "control.basic" in off["effective_capabilities"]
+            assert "control.l2_waypoint" not in off["effective_capabilities"]
             on = await g.call("primitive.activate", None, **toggle, enabled=True)
-            assert "control.basic" in on["effective_capabilities"]
+            assert "control.l2_waypoint" in on["effective_capabilities"]
             await g.start("s", "pkg.mock.perception")
             await until(lambda: "vision.target" in a.local.latest)
             await g.start("r")

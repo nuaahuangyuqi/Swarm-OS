@@ -92,7 +92,7 @@ async def work():
                                        payload=p).model_dump_json())
             elif msg.msg_type == "capability.data":
                 log("data", run, p["tag"], p["value"])
-            elif msg.msg_type == "event.report":
+            elif msg.msg_type == "event.push":
                 log("event", run, p["code"])
             elif msg.msg_type == "test.exit":
                 os._exit(12)

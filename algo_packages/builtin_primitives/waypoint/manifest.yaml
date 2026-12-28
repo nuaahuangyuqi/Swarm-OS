@@ -1,0 +1,12 @@
+manifest_version: "1.0"
+package_id: pkg.builtin.waypoint
+name: 仿真单航点
+version: "1.0.0"
+kind: primitive
+inputs:
+  spatial_type: none
+components:
+  agent:
+    entrypoint: "agent.main:main"
+    required_capabilities: [control.l1_position]
+    provided_capabilities: [control.l2_waypoint]

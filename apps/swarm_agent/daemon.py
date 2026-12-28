@@ -6,11 +6,11 @@ import time
 from collections import Counter
 
 from swarm_comm.client import AgentClient
-from swarm_comm.local import LocalHost
+from swarm_comm.local import LocalHost, local_command
 from swarm_comm.recovery import PendingResults
 from swarm_comm.route import Uplink
 from swarm_comm.schedule import Schedule
-from swarm_common import Ack, Command, Hello, Stream, uid
+from swarm_common import Envelope, Hello, uid
 from swarm_common.models import RunResult
 
 from .adapters.sim import SimAdapter
@@ -39,7 +39,10 @@ class AgentDaemon:
         self.sync = None
         self.client = None
         self.sequences = Counter()
-        self.local_seq = 0
+        self.local_seq = Counter()
+        self.stream_seq = 0
+        self.motion.on_status = self.action_status
+        self.motion.on_state = lambda run, state, reason: self.local.participant(run, config.agent_id, state, reason)
         self.queued_starts = set()
         self.latest = None
         self.last_status = {}
@@ -172,26 +175,43 @@ class AgentDaemon:
             self.results.flush(self.channel)
         await self.local.send(msg.run_id, "run.result_ack", {"status": "QUEUED"}, reply_to=msg.msg_id)
 
+    def action_status(self, status, local):
+        if local:
+            name = self.config.agent_id
+            msg = Envelope(sender=name, target=name, run_id=status.run_id,
+                           msg_type="control.status", payload=status.model_dump())
+            self.local.background(self.local.deliver(msg))
+        elif self.channel and not self.channel.closed:
+            self.channel.send("control.status", status.model_dump(), run_id=status.run_id)
+
     async def control(self, msg):
-        self.local_seq += 1
-        data = msg.payload
-        context = dict(run_id=msg.run_id, context_epoch=data.get("context_epoch", self.epoch),
-                       timestamp_ms=msg.timestamp_ms)
-        if msg.msg_type == "control.stream":
-            self.motion.stream(Stream(**context, seq=self.local_seq, mode=data["mode"],
-                                      frame=data["frame"], payload=data["payload"]))
-            return
+        received = self.local.received.get(msg.run_id, time.monotonic())
+        name = self.config.agent_id
+        scope = msg.run_id, name, name
+        stream = msg.msg_type == "control.stream"
         try:
-            resume = msg.msg_type == "control.resume"
-            cmd = Command(**context, cmd_id=data["cmd_id"], cmd_seq=self.local_seq,
-                          capability="control.basic" if resume else data["capability"],
-                          action="resume" if resume else data["action"], params=data.get("params", {}),
-                          ttl_ms=data.get("ttl_ms", 1000))
-        except (KeyError, ValueError):
-            ack = Ack(cmd_id=msg.msg_id, status="REJECTED", error_code=1001)
+            cmd = local_command(msg, self.epoch, (self.stream_seq if stream else self.local_seq[scope]) + 1)
+            if msg.target != name:
+                raise ValueError("端侧仅允许本机控制")
+        except ValueError:
+            return await self.local.control_result(msg, "REJECTED", error_code=1001)
+        if stream:
+            self.stream_seq = cmd.seq
+            self.motion.stream(cmd)
+            return
+        if cmd.run_id != self.active or cmd.context_epoch != self.epoch:
+            # 授权检查先于历史回执查询，防止撤权后命中旧 ACK。
+            ack = await self.motion.discrete(cmd, local=True)
+        elif not self.client.can_control(cmd.run_id, received):
+            return await self.local.control_result(msg, "REJECTED", error_code=5002)
         else:
-            ack = await self.motion.discrete(cmd)
-        await self.local.send(msg.run_id, "control.ack", ack.wire(), reply_to=msg.msg_id)
+            async def execute(command):
+                self.local_seq[scope] = command.cmd_seq
+                return await self.motion.discrete(command, local=True)
+
+            ack = await self.client.ledger.dispatch(name, name, cmd, received, execute)
+        await self.local.control_result(msg, ack.status, error_code=ack.error_code,
+                                        reason=ack.reason, message=ack.message)
 
     async def start(self, cfg):
         run = cfg["run_id"]
@@ -332,11 +352,7 @@ class AgentDaemon:
         c = self.config
         await self.adapter.connect()
         try:
-            defaults = c.default_active_primitives
-            if not defaults and any(s.is_builtin and s.package_id == "pkg.builtin.basic_motion"
-                                    for s in self.store.installed):
-                defaults = {"control.basic": "pkg.builtin.basic_motion"}
-            for tag, package in defaults.items():
+            for tag, package in c.default_active_primitives.items():
                 await self.store.activate(package, tag)
             hello = Hello(agent_id=c.agent_id, device_id=c.device_id, device_token=c.device_token,
                           device_type=c.device_type, adapter_type=c.adapter_type, source_type=c.source_type, agent_boot_id=self.boot,

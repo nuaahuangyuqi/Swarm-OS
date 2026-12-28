@@ -93,6 +93,8 @@ class PackageStore:
     async def activate(self, package_id, capability, enabled=True):
         package = self.packages[package_id]
         item = package.summary
+        if "control.basic" in item.provided_capabilities and (not enabled or "control.basic" not in self.hardware):
+            raise ValueError("control.basic 仅由适配器提供")
         if item.kind != "primitive" or capability not in item.provided_capabilities:
             raise ValueError("原语与能力不匹配")
         if enabled and package_id not in self.plugins:

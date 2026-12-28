@@ -165,7 +165,9 @@ class AgentClient:
     def invalid_payload(self, ch, msg):
         # 在创建控制任务之前拒绝，避免触发幂等记录、急停和撤权。
         cmd_id = msg.payload.get("cmd_id")
-        if msg.msg_type in ("control.discrete", "control.emergency") and isinstance(cmd_id, str):
+        if msg.msg_type in ("control.discrete", "control.emergency"):
+            if not isinstance(cmd_id, str):
+                cmd_id = msg.msg_id
             kind = "control.ack" if msg.msg_type == "control.discrete" else "control.emergency_ack"
             ack = Ack(cmd_id=cmd_id, status="REJECTED", error_code=1001, message="INVALID_SCHEMA")
             ch.send(kind, ack.wire(), reply_to=msg.msg_id, run_id=msg.run_id)

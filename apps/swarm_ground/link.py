@@ -8,6 +8,8 @@ from fastapi import WebSocketDisconnect
 from swarm_common import Command, Emergency, Envelope, uid
 from swarm_comm.recovery import GroundRecovery, live_main
 from swarm_comm.transport import noop
+from swarm_common.models import ControlStatus
+from swarm_comm.rpc import RpcResult
 
 from .preflight import GroundError
 
@@ -29,6 +31,7 @@ class GroundLink:
         self.identity = {}
         self.last_seen = {}
         self.emergency_seq = Counter()
+        self.cmd_seq = Counter()
         self.scheduler = None
 
     def register(self, name, token, metadata):
@@ -132,7 +135,13 @@ class GroundLink:
         name = node.name
         if msg.msg_type == "run.stop_ack":
             self.state.stop_ack(name, msg)
-        if msg.msg_type == "instance.status":
+        if msg.msg_type == "control.status":
+            run = self.scheduler.find(msg.run_id)
+            status = ControlStatus.model_validate(msg.payload)
+            if (run and name in run.participants and msg.sender == name and msg.target == "ground"
+                    and status.run_id == run.run_id):
+                await self.scheduler.local.deliver(msg)
+        elif msg.msg_type == "instance.status":
             self.scheduler.instance(name, msg)
         elif msg.msg_type == "event.report":
             self.store.event(dict(msg.payload, source=name))
@@ -187,9 +196,12 @@ class GroundLink:
         return node
 
     async def command(self, name, run, capability, action, params, ttl_ms=1000, cmd_id=None):
+        if run and name in run.participants and not self.nodes[name].online:
+            return RpcResult("NOT_SENT")
         node = self.authorized(name, run)
-        node.cmd_seq += 1
-        cmd = Command(cmd_id=cmd_id or uid("cmd"), cmd_seq=node.cmd_seq, run_id=run.run_id,
+        scope = run.run_id, "ground", name
+        self.cmd_seq[scope] += 1
+        cmd = Command(cmd_id=cmd_id or uid("cmd"), cmd_seq=self.cmd_seq[scope], run_id=run.run_id,
                       context_epoch=node.epoch, timestamp_ms=now_ms(), ttl_ms=ttl_ms,
                       capability=capability, action=action, params=params)
         return await node.request(cmd)

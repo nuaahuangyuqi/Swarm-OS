@@ -4,14 +4,33 @@ import json
 import os
 import secrets
 import sys
+import time
 from contextlib import asynccontextmanager
 
 from pydantic import ValidationError
 from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed
 
-from swarm_common import Envelope, Host, Wire
+from swarm_common import Command, Envelope, Host, Stream, Wire, uid
+from swarm_common.models import SystemEvent
 from .delivery import receipt, local_refusal
+
+
+def local_command(msg, epoch, seq):
+    data = msg.payload.copy()
+    if data.pop("run_id", msg.run_id) != msg.run_id or data.pop("target", msg.target) != msg.target:
+        raise ValueError("控制绑定不匹配")
+    if msg.msg_type == "control.resume":
+        if data.keys() - {"cmd_id", "ttl_ms", "context_epoch"}:
+            raise ValueError("恢复请求字段无效")
+        data.update(capability="control.basic", action="resume")
+    if data.keys() & {"timestamp_ms", "cmd_seq", "seq"}:
+        raise ValueError("序号和时间戳由宿主生成")
+    data.setdefault("context_epoch", epoch)
+    data.update(run_id=msg.run_id, timestamp_ms=msg.timestamp_ms)
+    if msg.msg_type == "control.stream":
+        return Stream(**data, seq=seq)
+    return Command(**data, cmd_seq=seq)
 
 
 class InstanceReady(Wire):
@@ -56,6 +75,8 @@ class LocalHost:
         self.ready = set()
         self.latest = {}
         self.subscriptions = set()
+        self.notifications = set()
+        self.received = {}
 
     @asynccontextmanager
     async def listen(self):
@@ -109,11 +130,12 @@ class LocalHost:
         try:
             await ws.send("READY")
             async for raw in ws:
+                received = time.monotonic()
                 msg = Envelope.model_validate_json(raw)
                 if msg.sender != self.name or msg.run_id != run:
                     self.trace("wrong_binding", run)
                     return await ws.close(1008)
-                if msg.payload.get("run_id", run) != run:
+                if msg.payload.get("run_id", run) != run and not msg.msg_type.startswith("control."):
                     return await ws.close(1008)
                 if msg.msg_type == "instance.ready":
                     try:
@@ -124,15 +146,19 @@ class LocalHost:
                         return await ws.close(1008)
                     self.ready.add(run)
                 elif kind == "service" and msg.msg_type.startswith("control."):
-                    await self.send(run, "control.ack", dict(cmd_id=msg.payload.get("cmd_id", msg.msg_id),
-                                    status="REJECTED", error_code=6002), reply_to=msg.msg_id)
+                    await self.control_result(msg, "REJECTED", error_code=6002)
                 elif msg.msg_type == "run.result" and self.on_result:
                     await self.on_result(msg)
                 elif msg.msg_type == "telemetry.get" and self.on_telemetry:
                     await self.on_telemetry(msg)
                 elif (kind == "main_task" and self.on_control and msg.msg_type in
                       ("control.discrete", "control.stream", "control.resume")):
-                    await self.on_control(msg)
+                    # 同一连接串行分派，计时包含宿主校验和回调排队。
+                    self.received[run] = received
+                    try:
+                        await self.on_control(msg)
+                    finally:
+                        self.received.pop(run, None)
                 elif kind == "service" and msg.msg_type == "capability.publish":
                     tag = msg.payload["tag"]
                     self.latest[tag] = (run, msg.payload["value"])
@@ -161,10 +187,37 @@ class LocalHost:
             for tag in lost:
                 del self.latest[tag]
             self.trace("unbound", run, lost)
-            if lost:
-                for target in list(self.clients):
-                    await self.send(target, "event.report", dict(code="CAPABILITY_LOST", tags=lost))
-            self.on_lost(run, lost)
+            try:
+                if lost:
+                    for target in list(self.clients):
+                        await self.event(target, "CAPABILITY_LOST", dict(tags=lost), "WARN")
+            finally:
+                self.on_lost(run, lost)
+
+    async def control_result(self, msg, outcome, *, error_code=None, reason=None, message=""):
+        cmd_id = msg.payload.get("cmd_id")
+        body = dict(cmd_id=cmd_id if isinstance(cmd_id, str) else msg.msg_id, outcome=outcome,
+                    error_code=error_code, reason=reason, message=message)
+        await self.send(msg.run_id, "control.ack", body, reply_to=msg.msg_id)
+
+    async def event(self, run, code, detail, severity="INFO"):
+        event = SystemEvent(event_id=uid("evt"), timestamp_ms=time.time_ns() // 1_000_000,
+                            severity=severity, source=self.name, run_id=run, code=code, title=code, detail=detail)
+        if run in self.clients:
+            try:
+                await self.send(run, "event.push", event.model_dump())
+            except ConnectionClosed:
+                pass
+
+    def participant(self, run, agent, status, reason=None):
+        if run in self.clients:
+            detail = dict(agent_id=agent, status=status, reason=reason)
+            self.background(self.event(run, "PARTICIPANT_STATE_CHANGED", detail))
+
+    def background(self, coro):
+        task = asyncio.create_task(coro)
+        self.notifications.add(task)
+        task.add_done_callback(self.notifications.discard)
 
     async def send(self, run, kind, payload, *, reply_to=None):
         msg = Envelope(sender=self.name, target=self.name, run_id=run, reply_to=reply_to, msg_type=kind, payload=payload)

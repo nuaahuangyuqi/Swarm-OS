@@ -40,7 +40,7 @@ def test_readiness(ground, field, value, code):
 def test_registry_hashes_and_inputs(ground):
     reg = ground.registry
     assert reg.providers("vision.target")[0].manifest.kind == "service"
-    assert reg.providers("control.basic")[0].manifest.kind == "primitive"
+    assert reg.providers("control.l2_waypoint")[0].manifest.kind == "primitive"
     name = "pkg.mock.hybrid"
     pkg = reg.packages[name]
     assert set(pkg.component_hashes) == {"ground", "agent"}

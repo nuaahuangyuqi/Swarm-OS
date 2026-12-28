@@ -140,11 +140,12 @@ def test_rest_and_ws():
                 await e.api("state", auth=False)
             assert error.value.code == 401
             assert len((await e.api("packages"))["packages"]) >= 5
-            primitive = dict(package_id="pkg.builtin.basic_motion", capability="control.basic", version="1.0.0")
+            primitive = dict(package_id="pkg.builtin.waypoint", capability="control.l2_waypoint", version="1.0.0")
             for enabled in (False, True):
                 reply = await e.api(f"agents/{A}/primitives", dict(primitive, enabled=enabled))
                 assert reply["status"] == "ACCEPTED"
-                assert ("control.basic" in reply["effective_capabilities"]) == enabled
+                assert "control.basic" in reply["effective_capabilities"]
+                assert ("control.l2_waypoint" in reply["effective_capabilities"]) == enabled
                 state_packages = (await e.api("state"))["agents"][A]["installed_packages"]
                 listed_packages = (await e.api("packages"))["installed_packages"][A]
                 for packages in (state_packages, listed_packages):
@@ -346,18 +347,20 @@ def test_e29_e30_detached_and_e32_plugin_event():
         async with lab() as e:
             await e.s.start(SERVICE, [A, B])
             agent = e.agents[A]
+            await e.g.link.rpc(A, "primitive.activate", package_id="pkg.builtin.waypoint",
+                               capability="control.l2_waypoint", version="1.0.0", enabled=True)
             run = await e.s.start(PATROL, [A, B])
             await until(lambda: len(run.node_results) == 2)
             for name in (A, B):
                 assert (await e.g.link.command(name, run, "control.basic", "takeoff", {})).outcome == "ACCEPTED"
-            plugin = agent.store.plugins["pkg.builtin.basic_motion"]
+            plugin = agent.store.plugins["pkg.builtin.waypoint"]
             original = plugin.start
 
             def slow(*args):
                 time.sleep(0.45)
 
             plugin.start = slow
-            reply = await e.g.link.command(A, run, "control.basic", "hold", {})
+            reply = await e.g.link.command(A, run, "control.l2_waypoint", "goto", {})
             assert reply.error_code == 5003
             await until(lambda: any(i["code"] == "PRIMITIVE_FAILED" for i in e.g.store.recent_events))
             plugin.start = original

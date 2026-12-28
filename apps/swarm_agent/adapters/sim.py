@@ -9,10 +9,12 @@ from .base import ExecResult
 
 
 class SimAdapter:
-    hardware_capabilities = ["telemetry.pose", "control.l0_raw"]
+    hardware_capabilities = ["telemetry.pose", "control.basic", "control.l1_velocity", "control.l1_position"]
 
-    def __init__(self, offset=None, *, device_profile=None):
+    def __init__(self, offset=None, *, device_profile=None, motion_delay=0.0):
         self.device_profile = device_profile
+        self.motion_delay = motion_delay
+        self.pending_height = None
         self.in_safe_hold = False
         self.control_active = False
         self.hold_mode = "HOLD"
@@ -38,12 +40,14 @@ class SimAdapter:
         self._step()
         self.device_connected = connected
         if not connected:
+            self.pending_height = None
             self.velocity = (0, 0, 0)
 
     def set_rc_override(self, active: bool):
         self.rc_override = active
         self.takeover_seen |= active
         if active:
+            self.pending_height = None
             self.velocity = (0, 0, 0)
 
     def set_emergency_behavior(self, mode: Literal["accept", "reject", "timeout", "unconfirmed"]):
@@ -53,6 +57,10 @@ class SimAdapter:
         now = time.monotonic()
         dt = now - self.updated
         self.updated = now
+        if self.pending_height and now >= self.pending_height[0] and self.device_connected:
+            self.z = self.pending_height[1]
+            self.in_air = self.z > 0
+            self.pending_height = None
         if self.armed and self.device_connected:
             vx, vy, vz = self.velocity
             self.x += vx * dt
@@ -94,20 +102,13 @@ class SimAdapter:
         elif action == "disarm" and not self.in_air:
             self.armed = False
         elif action == "takeoff" and self.armed:
-            height = params.get("altitude_rel_m", params.get("altitude_m", 2))
+            height = params.get("alt_rel_m", params.get("altitude_rel_m", params.get("altitude_m", 2)))
             if type(height) not in (int, float) or not math.isfinite(height) or height <= 0:
                 return ExecResult(False, 1001, "起飞高度须为有限正数")
-            self.z = height
-            self.in_air = True
-        elif action == "goto_enu" and self.armed:
-            try:
-                self._position(params)
-            except (KeyError, TypeError, ValueError):
-                return ExecResult(False, 1001, "无效 ENU 位置")
+            self._set_height(height)
         elif action == "land":
-            self.z = 0
-            self.in_air = False
-        elif action in ("takeoff", "goto_enu"):
+            self._set_height(0)
+        elif action == "takeoff":
             return ExecResult(False, 2003, "设备未解锁")
         elif action == "disarm":
             return ExecResult(False, 2003, "空中禁止上锁")
@@ -120,6 +121,13 @@ class SimAdapter:
         self.flight_mode = self.hold_mode if self.in_safe_hold else action.upper()
         return ExecResult(True)
 
+    def _set_height(self, height):
+        if self.motion_delay:
+            self.pending_height = (time.monotonic() + self.motion_delay, height)
+        else:
+            self.z = height
+            self.in_air = height > 0
+
     def release_control(self) -> None:
         self.cancel_motion()
         self.control_active = False
@@ -128,6 +136,7 @@ class SimAdapter:
             self.flight_mode = "IDLE"
 
     def cancel_motion(self):
+        self.pending_height = None
         self._step()
         self.velocity = (0, 0, 0)
 
@@ -142,6 +151,9 @@ class SimAdapter:
             self._position(p)
         else:
             # 仿真 l0_raw 采用与速度流相同的三轴输入。
+            if "vx_mps" in p:
+                keys = ("vx_f_mps", "vy_l_mps", "vz_u_mps") if frame.frame == "BODY_FLU" else ("vx_e_mps", "vy_n_mps", "vz_u_mps")
+                p = dict(zip(keys, (p["vx_mps"], p["vy_mps"], p["vz_mps"])))
             if frame.frame == "BODY_FLU":
                 f, l, z = (float(p[k]) for k in ("vx_f_mps", "vy_l_mps", "vz_u_mps"))
                 yaw = self.offset.dyaw_rad
@@ -162,8 +174,7 @@ class SimAdapter:
             return False
         if self.emergency_behavior == "timeout":
             raise TimeoutError("设备反馈超时")
-        self._step()
-        self.velocity = (0, 0, 0)
+        self.cancel_motion()
         self.control_active = False
         self.in_safe_hold = not land and self.emergency_behavior != "unconfirmed"
         self.flight_mode = "LAND" if land else self.hold_mode
