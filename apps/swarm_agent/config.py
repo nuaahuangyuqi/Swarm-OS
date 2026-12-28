@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
@@ -22,6 +22,7 @@ class AgentConfig:
     tls_ca_cert: str | None = None
     local_frame_offset: LocalFrameOffset | None = None
     device_type: str = "uav"
+    adapter_config: dict = field(default_factory=dict)
 
 
 def load_config(path: Path | str) -> AgentConfig:

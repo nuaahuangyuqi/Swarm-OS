@@ -13,6 +13,7 @@ from swarm_comm.schedule import Schedule
 from swarm_common import Envelope, Hello, uid
 from swarm_common.models import RunResult
 
+from .adapters.px4_bridge import Px4BridgeAdapter
 from .adapters.sim import SimAdapter
 from .arbitrator import MotionArbitrator
 from .config import AgentConfig
@@ -23,9 +24,16 @@ from .supervisor import ProcessSupervisor
 class AgentDaemon:
     def __init__(self, config: AgentConfig, adapter=None):
         self.config = config
-        if adapter is None and (config.source_type, config.adapter_type) != ("sim", "sim"):
-            raise ValueError("当前仅内置 sim，其他设备须提供对应适配器")
-        self.adapter = adapter or SimAdapter(config.local_frame_offset)
+        if adapter is None:
+            if (config.source_type, config.adapter_type) == ("sim", "sim"):
+                adapter = SimAdapter(config.local_frame_offset)
+            elif config.source_type in ("sim", "real") and config.adapter_type == "px4_bridge":
+                adapter = Px4BridgeAdapter(config.local_frame_offset, config.adapter_config,
+                                           device_id=config.device_id, agent_id=config.agent_id,
+                                           source_type=config.source_type)
+            else:
+                raise ValueError(f"不支持的设备组合 {config.source_type} + {config.adapter_type}")
+        self.adapter = adapter
         self.store = PackageStore(config.packages_dir, config.builtin_primitives_dir,
                                   self.adapter.hardware_capabilities)
         self.schedule = Schedule()

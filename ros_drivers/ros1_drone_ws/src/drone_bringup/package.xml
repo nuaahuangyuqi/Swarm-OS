@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>drone_bringup</name>
+  <version>0.1.0</version>
+  <description>Launch files and SITL/hardware parameters for drone_px4_node.</description>
+  <maintainer email="developer@example.com">drone_ws</maintainer>
+  <license>MIT</license>
+  <buildtool_depend>catkin</buildtool_depend>
+  <exec_depend>drone_px4_node</exec_depend>
+</package>
