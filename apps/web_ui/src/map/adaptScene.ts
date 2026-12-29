@@ -1,6 +1,6 @@
 import { phrase, type Sample, type Snapshot } from '../api/client'
 import { llaToEnu } from '../utils/geo'
-import { DEFAULT_ORIGIN } from './scene'
+import { DEFAULT_ORIGIN, mapColors } from './scene'
 import type { MapDraft, MapOverlayItem, MapSceneSnapshot, PointENU } from './types'
 
 export function poseOf(sample?: Sample | null): PointENU | undefined {
@@ -49,7 +49,7 @@ export function adaptScene(
       type: spatial.type,
       points: convert(spatial),
       label: '任务区域',
-      color: '#35dabc',
+      color: mapColors[theme].green,
     })
   if (run) {
     // 汇总结果可能同时出现在 node_results。
@@ -63,11 +63,12 @@ export function adaptScene(
           label: item.label,
           type: item.geometry_type,
           points: convert({ ...item, type: item.geometry_type }),
-          color: color && /^#[\da-f]{6}$/i.test(color) ? color : '#ffbf63',
+          color: color && /^#[\da-f]{6}$/i.test(color) ? color : mapColors[theme].amber,
         })
       }
   }
-  if (saved && !draft) overlays.push({ ...saved, key: 'saved', label: '本地标绘', color: '#60baff' })
+  if (saved && !draft)
+    overlays.push({ ...saved, key: 'saved', label: '本地标绘', color: mapColors[theme].accent })
   const group = drones.filter((d) => members.includes(d.drone_id) && d.status !== 'OFFLINE')
   const links = group.slice(1).map((d) => ({ from: group[0].pose, to: d.pose }))
   return {

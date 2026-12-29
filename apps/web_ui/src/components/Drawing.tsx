@@ -37,7 +37,7 @@ export function useDrawing() {
   }
   return {
     draft,
-    saved,
+    saved,save,
     begin,
     add,
     move,

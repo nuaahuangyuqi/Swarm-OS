@@ -1,0 +1,3718 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SwarmOS · 态势指挥台、AI 调度与机载部署原型</title>
+<style>
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; }
+main {
+  --bg: #0e1015;
+  --sidebar: #14171f;
+  --card: #181c25;
+  --panel: rgba(20, 24, 33, .90);
+  --content: #222735;
+  --text: #f1f5f9;
+  --muted: #94a3b8;
+  --line: rgba(255, 255, 255, .09);
+  --fill: rgba(255, 255, 255, .06);
+  --fill-hover: rgba(255, 255, 255, .10);
+  --accent: #3b82f6;
+  --accent-fg: #ffffff;
+  --cyan: #22d3ee;
+  --green: #22c55e;
+  --amber: #f59e0b;
+  --red: #ef4444;
+  --shadow: 0 18px 46px rgba(0, 0, 0, .38), 0 1px 0 rgba(255, 255, 255, .05) inset;
+  --grid: rgba(148, 163, 184, .10);
+  --grid-major: rgba(148, 163, 184, .22);
+  --map-bg: radial-gradient(circle at 50% 42%, #182032 0%, #0e1015 68%);
+  color-scheme: dark;
+  position: fixed;
+  inset: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+main[data-theme="light"] {
+  --bg: #f1f5f9;
+  --sidebar: #ffffff;
+  --card: #ffffff;
+  --panel: rgba(255, 255, 255, .92);
+  --content: #e9eef5;
+  --text: #0f172a;
+  --muted: #64748b;
+  --line: rgba(15, 23, 42, .10);
+  --fill: rgba(15, 23, 42, .05);
+  --fill-hover: rgba(15, 23, 42, .09);
+  --accent: #2563eb;
+  --accent-fg: #ffffff;
+  --cyan: #0891b2;
+  --green: #16a34a;
+  --amber: #d97706;
+  --red: #dc2626;
+  --shadow: 0 14px 36px rgba(15, 23, 42, .12), 0 1px 0 rgba(255, 255, 255, .9) inset;
+  --grid: rgba(100, 116, 139, .14);
+  --grid-major: rgba(71, 85, 105, .28);
+  --map-bg: radial-gradient(circle at 50% 42%, #f8fafc 0%, #e5ecf4 72%);
+  color-scheme: light;
+}
+input, textarea, pre, code { user-select: text; }
+main ::-webkit-scrollbar { width: 6px; height: 6px; }
+main ::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--muted) 30%, transparent); border-radius: 99px; }
+main ::-webkit-scrollbar-track { background: transparent; }
+
+/* Common controls */
+button, input, select, textarea {
+  font: inherit;
+  color: inherit;
+  border: none;
+  border-radius: 9px;
+  padding: 6px 10px;
+  background: var(--fill);
+  outline: none;
+}
+input:focus-visible, select:focus-visible, textarea:focus-visible {
+  box-shadow: 0 0 0 1.5px var(--accent);
+}
+button, select { cursor: pointer; white-space: nowrap; }
+button { font-weight: 550; transition: background .14s, color .14s, border-color .14s, opacity .14s; }
+button:hover:not(:disabled), button[aria-pressed="true"], .active-btn {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+button:disabled { opacity: .42; cursor: default; }
+button.primary { background: var(--accent); color: var(--accent-fg); font-weight: 600; }
+button.primary:hover:not(:disabled) { background: color-mix(in srgb, var(--accent) 88%, black); color: var(--accent-fg); }
+button.danger { background: var(--red); color: #fff; font-weight: 600; }
+button.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--red) 88%, black); color: #fff; }
+button.hold { color: var(--amber); background: color-mix(in srgb, var(--amber) 14%, transparent); }
+button.hold:hover:not(:disabled) { color: var(--amber); background: color-mix(in srgb, var(--amber) 24%, transparent); }
+button.good-btn { color: var(--green); background: color-mix(in srgb, var(--green) 14%, transparent); }
+button.good-btn:hover:not(:disabled) { color: var(--green); background: color-mix(in srgb, var(--green) 24%, transparent); }
+button.ghost { background: transparent; padding: 4px 7px; }
+button.sm { padding: 4px 8px; font-size: 12px; border-radius: 7px; }
+button.wide { width: 100%; padding: 9px 12px; }
+input:not([type="checkbox"]), select, textarea { width: 100%; margin-top: 4px; border: 1px solid var(--line); }
+input[type="checkbox"] { width: 15px; height: 15px; padding: 0; accent-color: var(--accent); cursor: pointer; }
+label { display: block; margin: 9px 0; font-size: 12px; color: var(--muted); }
+label.inline { display: flex; align-items: center; gap: 7px; color: var(--text); cursor: pointer; margin: 6px 0; }
+small, code, kbd { font-size: 11px; color: var(--muted); }
+code, pre, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+.row { display: flex; align-items: center; gap: 7px; }
+.row.wrap { flex-wrap: wrap; }
+.spread { justify-content: space-between; }
+.good { color: var(--green); }
+.cyan { color: var(--cyan); }
+.amber { color: var(--amber); }
+.bad { color: var(--red); }
+.muted { color: var(--muted); }
+.glass {
+  background: var(--panel);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  box-shadow: var(--shadow);
+}
+.pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 10px; border-radius: 99px;
+  background: var(--content); font-size: 12px; font-weight: 500;
+}
+.badge {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1.5px 7px; border-radius: 99px;
+  font-size: 11px; font-weight: 600; line-height: 1.45;
+  background: color-mix(in srgb, currentColor 13%, transparent);
+  white-space: nowrap;
+}
+.badge.real { color: var(--amber); border: 1px solid color-mix(in srgb, var(--amber) 35%, transparent); }
+.badge.sim { color: var(--cyan); border: 1px solid color-mix(in srgb, var(--cyan) 32%, transparent); }
+.badge.type { color: var(--muted); background: var(--fill); font-weight: 500; }
+.badge.ok { color: var(--green); }
+.badge.warn { color: var(--amber); }
+.badge.err { color: var(--red); }
+.badge.unk { color: var(--muted); background: var(--fill); }
+
+/* Header & alarm */
+header {
+  position: absolute; inset: 0 0 auto; height: 48px; padding: 0 12px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  background: var(--sidebar); border-bottom: 1px solid var(--line); z-index: 20; font-size: 12px;
+}
+.brand { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 700; letter-spacing: -.3px; margin-right: 4px; }
+.brand-mark {
+  display: grid; place-items: center; width: 24px; height: 24px; border-radius: 8px;
+  background: linear-gradient(135deg, var(--accent), var(--cyan)); color: #fff; font-size: 12px; font-weight: 800;
+}
+.task-pill {
+  position: absolute; left: 50%; transform: translateX(-50%);
+  max-width: 30vw; overflow: hidden; text-overflow: ellipsis;
+  border: 1px solid var(--line);
+}
+.dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; flex: none; }
+.dot.pulse { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 60%, transparent); animation: pulse 2s infinite; }
+@keyframes pulse { 70% { box-shadow: 0 0 0 6px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+.alarm {
+  position: absolute; top: 48px; left: 0; right: 0; min-height: 36px; padding: 6px 14px;
+  display: flex; align-items: center; justify-content: center; gap: 12px; flex-wrap: wrap;
+  background: var(--red); color: #fff; font-size: 12px; font-weight: 600; z-index: 19;
+  box-shadow: 0 8px 24px rgba(239, 68, 68, .35);
+}
+.alarm button { background: #fff; color: #991b1b; padding: 3px 10px; font-size: 12px; font-weight: 600; }
+.settings-pop {
+  position: absolute; top: 54px; left: 108px; width: 312px; padding: 14px 16px; z-index: 30;
+}
+
+/* Left icon rail */
+nav.rail {
+  position: absolute; left: 0; top: 48px; bottom: 0; width: 52px; padding: 10px 0;
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  background: var(--sidebar); border-right: 1px solid var(--line); z-index: 15;
+}
+main.has-alarm nav.rail { top: 84px; }
+nav.rail button {
+  position: relative; width: 42px; height: 42px; padding: 0; background: transparent;
+  color: var(--muted); border-radius: 11px;
+  display: grid; place-content: center; justify-items: center; gap: 2px;
+  font-size: 10px; line-height: 1;
+}
+nav.rail svg { width: 17px; height: 17px; stroke: currentColor; stroke-width: 1.8; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+nav.rail button[aria-pressed="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+nav.rail button[aria-pressed="true"]::after {
+  content: ""; position: absolute; left: -5px; top: 10px; width: 3px; height: 22px;
+  background: var(--accent); border-radius: 0 3px 3px 0;
+}
+nav.rail .sep { width: 24px; height: 1px; background: var(--line); margin: 4px 0; }
+nav.rail .rail-badge {
+  position: absolute; top: 4px; right: 4px; min-width: 14px; height: 14px; padding: 0 3px;
+  border-radius: 99px; background: var(--red); color: #fff; font-size: 9px; font-weight: 700;
+  display: grid; place-items: center;
+}
+nav.rail button.add-btn {
+  margin-top: auto; width: 36px; height: 36px; border: 1px dashed var(--muted); font-size: 18px;
+}
+
+/* Map host */
+.map-host {
+  position: absolute; inset: 48px 0 0 52px;
+  background: var(--map-bg); overflow: hidden;
+}
+main.focus-mode .map-host { left: 0; }
+main.has-alarm .map-host { top: 84px; }
+.map-host canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+.map-host.drawing canvas { cursor: crosshair; }
+.map-tools {
+  position: absolute; top: 14px; right: 14px; padding: 4px; z-index: 8;
+  display: flex; align-items: center; gap: 3px; border-radius: 12px;
+}
+main.has-inspector .map-tools { right: 374px; }
+.map-hint {
+  position: absolute; top: 14px; left: 16px; padding: 5px 11px; z-index: 6;
+  font-size: 11px; color: var(--muted); pointer-events: none; border-radius: 99px;
+}
+main.has-drawer .map-hint { left: 416px; }
+.draw-bar {
+  position: absolute; top: 14px; left: 50%; transform: translateX(-50%);
+  padding: 6px 12px; z-index: 12; display: flex; align-items: center; gap: 8px;
+  border-color: color-mix(in srgb, var(--cyan) 50%, transparent);
+}
+.scale-bar {
+  position: absolute; left: 66px; bottom: 16px; font-size: 11px; color: var(--muted);
+  border-bottom: 2px solid var(--muted); width: 72px; text-align: center; pointer-events: none; z-index: 5;
+}
+main.focus-mode .scale-bar { left: 16px; }
+
+/* Drawers & Inspector */
+aside.drawer, aside.inspector {
+  position: absolute; top: 62px; bottom: 16px; width: min(352px, calc(100vw - 82px));
+  display: flex; flex-direction: column; overflow: hidden; z-index: 10;
+  animation: slideIn .2s ease;
+}
+main.has-alarm aside.drawer, main.has-alarm aside.inspector { top: 98px; }
+aside.drawer { left: 64px; --dx: -18px; }
+aside.inspector { right: 14px; --dx: 18px; bottom: 14px; }
+@keyframes slideIn { from { opacity: 0; transform: translateX(var(--dx, 0)); } }
+.panel-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 12px 15px; border-bottom: 1px solid var(--line); flex: none;
+}
+.panel-head h2 { margin: 0; font-size: 14px; font-weight: 650; }
+.panel-body { flex: 1; overflow: auto; padding: 12px 15px 18px; }
+.sec { border-top: 1px solid var(--line); margin-top: 13px; padding-top: 11px; }
+.sec:first-child { border-top: 0; margin-top: 0; padding-top: 0; }
+.sec h3 { margin: 0 0 8px; font-size: 12px; font-weight: 650; color: var(--text); display: flex; align-items: center; justify-content: space-between; }
+.card {
+  background: color-mix(in srgb, var(--content) 65%, transparent);
+  border: 1px solid var(--line); border-radius: 11px; padding: 9px 11px; margin-bottom: 8px;
+}
+.card.warn { border-color: color-mix(in srgb, var(--amber) 45%, transparent); background: color-mix(in srgb, var(--amber) 7%, transparent); }
+.card.err { border-color: color-mix(in srgb, var(--red) 45%, transparent); background: color-mix(in srgb, var(--red) 7%, transparent); }
+.card.ok { border-color: color-mix(in srgb, var(--green) 42%, transparent); background: color-mix(in srgb, var(--green) 7%, transparent); }
+
+/* Metrics & pipeline */
+.metrics-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; margin: 10px 0; }
+.metric-box { background: var(--fill); border: 1px solid var(--line); border-radius: 10px; padding: 7px 9px; }
+.metric-box small { display: block; margin-bottom: 2px; }
+.metric-box strong { font-size: 17px; font-weight: 650; }
+.kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px 10px; font-size: 12px; }
+.kv-grid div { display: flex; justify-content: space-between; gap: 6px; padding: 2px 0; border-bottom: 1px dashed var(--line); }
+.health-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 5px; }
+.h-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 4px;
+  padding: 5px 8px; border-radius: 8px; font-size: 11px; border: 1px solid var(--line);
+  background: var(--fill);
+}
+.h-item.ok { border-color: color-mix(in srgb, var(--green) 36%, transparent); color: var(--green); }
+.h-item.err { border-color: color-mix(in srgb, var(--red) 40%, transparent); color: var(--red); }
+.h-item.unk { color: var(--muted); }
+.h-item span:first-child { color: var(--text); opacity: .88; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pipeline { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin: 10px 0; }
+.pipe-step {
+  text-align: center; font-size: 11px; padding: 5px 2px;
+  border-bottom: 2px solid var(--line); color: var(--muted);
+}
+.pipe-step.done { border-color: var(--green); color: var(--green); }
+.pipe-step.curr { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.pipe-step.fail { border-color: var(--red); color: var(--red); }
+.progress-track { height: 5px; border-radius: 99px; background: var(--fill); overflow: hidden; margin: 6px 0; }
+.progress-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--accent), var(--cyan)); transition: width .2s; }
+.params-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.switch-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 9px; border-radius: 9px; background: var(--fill); margin-bottom: 6px; font-size: 12px;
+}
+.toggle {
+  position: relative; width: 34px; height: 19px; border-radius: 99px;
+  background: var(--content); border: 1px solid var(--line); padding: 0; flex: none;
+}
+.toggle::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 13px; height: 13px;
+  border-radius: 50%; background: var(--muted); transition: transform .16s, background .16s;
+}
+.toggle[aria-checked="true"] { background: color-mix(in srgb, var(--accent) 30%, transparent); border-color: var(--accent); }
+.toggle[aria-checked="true"]::after { transform: translateX(15px); background: var(--accent); }
+.hash-box {
+  background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+  padding: 6px 8px; margin-top: 5px; font-size: 11px; overflow-wrap: anywhere;
+}
+
+/* Segmented tabs */
+.seg { display: inline-flex; gap: 2px; padding: 3px; border-radius: 99px; background: var(--content); }
+.seg button { padding: 3px 10px; border-radius: 99px; font-size: 11px; background: transparent; color: var(--muted); }
+.seg button[aria-pressed="true"] { background: var(--card); color: var(--text); box-shadow: 0 1px 3px rgba(0,0,0,.18); }
+
+/* Bottom center stacked area: AI popover -> AI capsule -> Fleet dock */
+.bottom-stack {
+  position: absolute; bottom: 14px; left: calc(50% + 26px); transform: translateX(-50%);
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  max-width: calc(100vw - 88px); z-index: 14; pointer-events: none;
+}
+main.focus-mode .bottom-stack { left: 50%; }
+main.has-inspector:not(.has-drawer) .bottom-stack { left: calc(50% - 157px); max-width: calc(100vw - 440px); }
+main.has-drawer:not(.has-inspector) .bottom-stack { left: calc(50% + 208px); max-width: calc(100vw - 444px); }
+main.has-drawer.has-inspector .bottom-stack { left: calc(50% + 26px); max-width: calc(100vw - 796px); }
+main.full-workspace .bottom-stack { display: none; }
+.bottom-stack > * { pointer-events: auto; }
+
+.ai-popover {
+  width: min(680px, 100%);
+  max-height: min(46vh, 430px);
+  display: flex; flex-direction: column; overflow: hidden;
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--line));
+  animation: popUp .18s ease;
+}
+@keyframes popUp { from { opacity: 0; transform: translateY(10px) scale(.985); } }
+.ai-pop-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 9px 13px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--sidebar) 70%, transparent);
+}
+.ai-messages {
+  flex: 1; overflow: auto; padding: 11px 13px; display: flex; flex-direction: column; gap: 10px;
+}
+.msg { max-width: 96%; display: flex; flex-direction: column; gap: 5px; }
+.msg.user { align-self: flex-end; }
+.msg.assistant { align-self: flex-start; width: 100%; }
+.msg-bubble {
+  padding: 7px 11px; border-radius: 12px; font-size: 12.5px; line-height: 1.5;
+  background: var(--content); border: 1px solid var(--line);
+}
+.msg.user .msg-bubble {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+}
+.plan-card {
+  border: 1px solid color-mix(in srgb, var(--cyan) 38%, var(--line));
+  background: color-mix(in srgb, var(--card) 88%, transparent);
+  border-radius: 12px; padding: 10px 12px;
+}
+.plan-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px 12px; font-size: 12px; margin: 7px 0; }
+.ai-chips {
+  display: flex; gap: 5px; flex-wrap: wrap; padding: 0 13px 8px;
+}
+.ai-chip {
+  padding: 3px 9px; border-radius: 99px; font-size: 11px;
+  background: var(--fill); border: 1px solid var(--line); color: var(--muted);
+}
+.ai-chip:hover { color: var(--text); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+
+.ai-capsule {
+  width: min(640px, 100%);
+  display: flex; align-items: center; gap: 7px;
+  padding: 6px 8px 6px 12px; border-radius: 99px;
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--line));
+}
+.ai-spark {
+  color: var(--cyan); font-size: 15px; flex: none;
+  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--cyan) 60%, transparent));
+}
+.ai-capsule input {
+  flex: 1; margin: 0; border: none; background: transparent; padding: 5px 4px;
+  font-size: 13px; box-shadow: none;
+}
+.ai-capsule input:focus-visible { box-shadow: none; }
+.ai-kbd {
+  padding: 2px 6px; border-radius: 6px; background: var(--fill); border: 1px solid var(--line);
+  font-size: 10px; color: var(--muted); flex: none;
+}
+
+.fleet-dock {
+  display: flex; align-items: center; gap: 4px; padding: 5px 8px;
+  border-radius: 99px; font-size: 12px; max-width: 100%;
+}
+.fleet-list {
+  display: flex; align-items: center; gap: 4px; overflow: auto;
+  padding-right: 8px; margin-right: 3px; border-right: 1px solid var(--line);
+}
+.agent-chip {
+  display: inline-flex; align-items: center; gap: 4px; border-radius: 99px;
+  background: var(--fill); padding: 2px;
+}
+.agent-chip button { background: transparent; border-radius: 99px; padding: 4px 8px; font-size: 11.5px; }
+.fleet-dock > button { background: transparent; padding: 5px 8px; font-size: 12px; border-radius: 99px; }
+
+/* AI History sidebar item */
+.session-item {
+  border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; margin-bottom: 7px;
+  background: var(--fill); cursor: pointer; transition: border-color .14s, background .14s;
+}
+.session-item:hover { background: var(--fill-hover); }
+.session-item.active {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.session-title { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* Network full workspace (v4 heritage) */
+.network {
+  position: absolute; inset: 48px 0 0 52px;
+  display: grid; grid-template-columns: minmax(0, 1fr);
+  background: var(--bg); z-index: 13; font-size: 12px;
+}
+main.has-alarm .network { top: 84px; }
+.net-list, .topology { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.net-bar {
+  display: flex; align-items: center; gap: 8px; padding: 9px 16px; overflow: auto; flex: none;
+  background: var(--sidebar); border-bottom: 1px solid var(--line); white-space: nowrap;
+}
+.net-bar strong { font-size: 14px; margin-right: 4px; }
+.table-scroll { overflow: auto; padding: 8px 16px; flex: 1; }
+.network table { width: 100%; border-collapse: collapse; text-align: left; white-space: nowrap; }
+.network th { position: sticky; top: -8px; color: var(--muted); background: var(--bg); font-weight: 500; z-index: 1; }
+.network th, .network td { padding: 9px 11px; border-bottom: 1px solid var(--line); }
+.network tbody tr { cursor: pointer; transition: background .14s; }
+.network tbody tr:hover { background: var(--fill); }
+.network tr[aria-selected="true"] { background: color-mix(in srgb, var(--accent) 11%, transparent); }
+.splitter {
+  cursor: row-resize; touch-action: none; display: grid; place-items: center;
+  background: var(--sidebar); border-block: 1px solid var(--line);
+}
+.splitter::before {
+  content: ""; width: 42px; height: 4px; border-radius: 4px;
+  background: color-mix(in srgb, var(--muted) 42%, transparent); transition: width .15s, background .15s;
+}
+.splitter:is(:hover, :active)::before { background: var(--accent); width: 68px; }
+.topology { position: relative; }
+.topo-caption { position: absolute; top: 12px; left: 16px; z-index: 2; display: flex; align-items: center; gap: 8px; pointer-events: none; }
+.topo-caption .glass { padding: 6px 12px; border-radius: 99px; display: flex; align-items: center; gap: 10px; }
+.topo-tools { position: absolute; top: 12px; right: 16px; z-index: 2; display: flex; align-items: center; gap: 3px; padding: 4px; border-radius: 12px; }
+.topo-graph { flex: 1; position: relative; min-height: 0; overflow: hidden; }
+.topo-graph canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; touch-action: none; }
+.topo-graph canvas:active { cursor: grabbing; }
+.topo-card { position: absolute; right: 16px; bottom: 16px; width: 292px; padding: 12px 14px; z-index: 3; }
+.topo-hover { position: absolute; width: 242px; padding: 10px 12px; pointer-events: none; z-index: 3; font-size: 12px; }
+.legend span { display: inline-flex; align-items: center; gap: 5px; }
+.legend i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+.legend .peer-line { width: 14px; height: 0; border-top: 2px dashed var(--accent); border-radius: 0; }
+.tool-divider { height: 16px; border-left: 1px solid var(--line); margin: 0 3px; }
+
+/* Onboard SSH Push & Deploy workspace */
+.deploy {
+  position: absolute; inset: 48px 0 0 52px;
+  display: flex; flex-direction: column;
+  background: var(--bg); z-index: 13; font-size: 12px; overflow: hidden;
+}
+main.has-alarm .deploy { top: 84px; }
+.deploy-bar {
+  display: flex; align-items: center; gap: 8px; padding: 9px 16px; flex: none;
+  background: var(--sidebar); border-bottom: 1px solid var(--line); white-space: nowrap; overflow: auto;
+}
+.deploy-bar strong { font-size: 14px; margin-right: 4px; }
+.deploy-bar select { width: auto; margin: 0; padding: 4px 9px; font-size: 12px; }
+.deploy-grid {
+  flex: 1; min-height: 0; overflow: hidden;
+  display: grid; grid-template-columns: minmax(340px, 415px) minmax(0, 1fr);
+  gap: 14px; padding: 14px 16px;
+}
+.deploy-left { overflow: auto; display: flex; flex-direction: column; gap: 9px; padding-right: 2px; }
+.deploy-right { min-height: 0; display: flex; flex-direction: column; gap: 12px; }
+.deploy-card {
+  background: var(--card); border: 1px solid var(--line); border-radius: 13px; padding: 10px 13px;
+}
+.deploy-card h3 {
+  margin: 0 0 8px; font-size: 12.5px; font-weight: 650;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.deploy-card label { margin: 5px 0; }
+.deploy-card label.inline { align-items: flex-start; line-height: 1.45; margin: 5px 0; }
+.deploy-card label.inline input[type="checkbox"] { flex: none; margin-top: 2px; }
+.pipe-5 { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin: 8px 0 10px; }
+.pipe-5 .pipe-step { font-size: 11px; padding: 5px 2px; border-bottom-width: 2.5px; }
+.term-card {
+  flex: 1; min-height: 220px; display: flex; flex-direction: column; overflow: hidden;
+  background: #0a0d13; border: 1px solid rgba(255, 255, 255, .10); border-radius: 13px; color: #e2e8f0;
+}
+.term-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 8px 12px; background: #121722; border-bottom: 1px solid rgba(255, 255, 255, .08); flex: none;
+}
+.term-out {
+  flex: 1; overflow: auto; padding: 10px 12px;
+  font: 11.5px/1.6 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  white-space: pre-wrap; overflow-wrap: anywhere; user-select: text;
+}
+.term-line { margin: 0 0 1px; }
+.term-line.cmd { color: #38bdf8; }
+.term-line.ok { color: #4ade80; }
+.term-line.warn { color: #fbbf24; }
+.term-line.err { color: #f87171; }
+.term-line.dim { color: #94a3b8; }
+.term-form {
+  display: flex; align-items: center; gap: 8px; padding: 8px 10px; flex: none;
+  background: #10151f; border-top: 1px solid rgba(255, 255, 255, .08);
+}
+.term-ps1 { color: #4ade80; font: 600 12px ui-monospace, monospace; flex: none; }
+.term-form input {
+  flex: 1; margin: 0; border: none; background: transparent; color: #f1f5f9;
+  font: 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; padding: 4px 2px;
+}
+.term-form input:focus-visible { box-shadow: none; }
+@media (max-width: 980px) {
+  .deploy-grid { grid-template-columns: 1fr; overflow: auto; }
+  .deploy-left { overflow: visible; }
+  .term-card { min-height: 300px; }
+}
+
+/* Modal */
+.modal-shade {
+  position: absolute; inset: 0; background: rgba(0, 0, 0, .52);
+  display: grid; place-items: center; z-index: 40;
+}
+.modal {
+  width: min(510px, 94vw); max-height: 92vh; display: flex; flex-direction: column;
+  background: var(--card); border: 1px solid var(--line); border-radius: 16px;
+  box-shadow: var(--shadow); overflow: hidden;
+}
+.modal-body { padding: 14px 18px; overflow: auto; }
+.modal-foot {
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+  padding: 11px 18px; border-top: 1px solid var(--line); background: var(--sidebar);
+}
+.modal pre {
+  background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
+  padding: 10px 12px; font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0;
+}
+
+/* Event item */
+.evt-item {
+  border-bottom: 1px solid var(--line); padding: 8px 4px; font-size: 12px; cursor: pointer;
+}
+.evt-item:hover { background: var(--fill); border-radius: 7px; }
+.evt-item.critical { border-left: 3px solid var(--red); padding-left: 8px; }
+.evt-item.warn { border-left: 3px solid var(--amber); padding-left: 8px; }
+
+/* Toast */
+.toast {
+  position: absolute; top: 58px; left: 50%; transform: translateX(-50%);
+  padding: 7px 14px; border-radius: 99px; font-size: 12px; z-index: 35;
+  max-width: min(640px, 90vw); border-color: color-mix(in srgb, var(--amber) 40%, var(--line));
+  animation: popUp .15s ease;
+}
+main.has-alarm .toast { top: 96px; }
+.hidden { display: none !important; }
+.empty { text-align: center; padding: 24px 12px; color: var(--muted); font-size: 12px; }
+
+@media (max-width: 1100px) {
+  .task-pill { position: static; transform: none; max-width: 24vw; }
+  .header-stat { display: none; }
+  main.has-drawer .map-hint { display: none; }
+}
+@media (max-width: 780px) {
+  .brand-text, .scale-bar, .ai-kbd { display: none; }
+  aside.inspector { top: auto; bottom: 132px; height: 42vh; }
+  .fleet-list { max-width: 56vw; }
+}
+</style>
+</head>
+<body>
+<main id="app" data-theme="dark">
+  <!-- Top Bar -->
+  <header>
+    <div class="row">
+      <div class="brand">
+        <span class="brand-mark">S</span>
+        <span class="brand-text">SwarmOS</span>
+      </div>
+      <button class="pill" id="connBtn" type="button"></button>
+      <span class="muted header-stat" id="fleetSummary"></span>
+    </div>
+    <button class="pill task-pill" id="taskPill" type="button"></button>
+    <div class="row">
+      <button class="ghost" id="themeBtn" type="button" title="切换明暗主题">☼</button>
+      <button class="good-btn sm hidden" id="resumeAllBtn" type="button"></button>
+      <button class="hold sm" id="holdAllBtn" type="button">HOLD</button>
+      <button class="danger sm" id="landAllBtn" type="button">LAND</button>
+    </div>
+  </header>
+
+  <!-- Connection Popover -->
+  <form class="glass settings-pop hidden" id="connPop">
+    <div class="row spread" style="margin-bottom:6px">
+      <strong style="font-size:13px">Ground 连接设置</strong>
+      <button class="ghost sm" type="button" id="connClose">×</button>
+    </div>
+    <label>服务地址<input id="groundUrlInput" value="http://127.0.0.1:8765"></label>
+    <label>操作员 Token<input id="operatorTokenInput" type="password" value="replace-with-operator-token"></label>
+    <small>设计原型为离线演示状态，真实前端将直连 REST + /ws/ui</small>
+    <div class="row" style="margin-top:10px;justify-content:flex-end">
+      <button class="primary sm" type="submit">应用</button>
+    </div>
+  </form>
+
+  <!-- Safety Alarm Banner -->
+  <div class="alarm hidden" id="alarmBanner" role="alert">
+    <span id="alarmText"></span>
+    <button type="button" id="alarmAckBtn">我已核对遥测</button>
+  </div>
+
+  <!-- Toast -->
+  <div class="glass toast hidden" id="toast" role="status"></div>
+
+  <!-- Left Rail -->
+  <nav class="rail" aria-label="工作区">
+    <button type="button" data-panel="mission" title="任务中心 · 1">
+      <svg viewBox="0 0 24 24"><path d="M5 3l14 9-14 9z"/></svg>任务
+    </button>
+    <button type="button" data-panel="services" title="服务与算法包 · 2">
+      <svg viewBox="0 0 24 24"><path d="M12 2l9 5-9 5-9-5zM3 12l9 5 9-5M3 17l9 5 9-5"/></svg>包库
+    </button>
+    <button type="button" data-panel="events" title="事件日志 · 3">
+      <svg viewBox="0 0 24 24"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>日志
+      <span class="rail-badge hidden" id="evtBadge">0</span>
+    </button>
+    <div class="sep"></div>
+    <button type="button" data-panel="network" title="组网与设备 · 4">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.2"/><circle cx="6" cy="18" r="2.2"/><circle cx="18" cy="18" r="2.2"/><path d="M10.8 7.1L7.1 16M13.2 7.1L16.9 16M8.2 18h7.6"/></svg>组网
+    </button>
+    <button type="button" data-panel="deploy" title="机载推送与部署 · 5">
+      <svg viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg>部署
+    </button>
+    <button type="button" data-panel="ai-history" title="AI 调度会话历史 · 6">
+      <svg viewBox="0 0 24 24"><path d="M12 3l1.7 4.3L18 9l-4.3 1.7L12 15l-1.7-4.3L6 9l4.3-1.7z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg>AI
+    </button>
+    <button type="button" class="add-btn" id="railAddBtn" title="接入新设备">＋</button>
+  </nav>
+
+  <!-- Main 3D/2D Map -->
+  <div class="map-host" id="mapHost">
+    <canvas id="mapCanvas"></canvas>
+    <div class="glass map-hint" id="mapHint">3D ENU · 左键平移 / 右键旋转 / 滚轮缩放 / 点击选机 / Shift+点机编队</div>
+    <div class="glass map-tools">
+      <button class="sm" id="mode3dBtn" aria-pressed="true">3D</button>
+      <button class="sm" id="mode2dBtn" aria-pressed="false">2D</button>
+      <span style="width:1px;height:14px;background:var(--line)"></span>
+      <button class="sm" id="compassBtn" title="指北复位 (N)"><span id="compassArrow" style="display:inline-block">↑</span> N</button>
+      <button class="sm" id="resetViewBtn" title="重置视角 (F)">⌖</button>
+      <button class="sm" id="samplePolyBtn" title="载入 24×12 示例区">示例区</button>
+    </div>
+    <div class="glass draw-bar hidden" id="drawBar">
+      <span class="cyan" id="drawText">标绘多边形：点击地图添加顶点</span>
+      <button class="sm" id="drawUndoBtn">撤销</button>
+      <button class="primary sm" id="drawDoneBtn">完成标绘</button>
+      <button class="sm" id="drawCancelBtn">取消</button>
+    </div>
+  </div>
+  <div class="scale-bar" id="scaleBar">10 m</div>
+
+  <!-- Left Drawer (shared container) -->
+  <aside class="glass drawer hidden" id="leftDrawer">
+    <div class="panel-head">
+      <h2 id="drawerTitle"></h2>
+      <div class="row">
+        <span id="drawerHeadExtra"></span>
+        <button class="ghost sm" type="button" id="drawerCloseBtn" title="收起 (Esc)">×</button>
+      </div>
+    </div>
+    <div class="panel-body" id="drawerBody"></div>
+  </aside>
+
+  <!-- Right Single-Agent Inspector -->
+  <aside class="glass inspector hidden" id="inspector">
+    <div class="panel-head">
+      <h2 id="inspTitle"></h2>
+      <button class="ghost sm" type="button" id="inspCloseBtn">×</button>
+    </div>
+    <div class="panel-body" id="inspBody"></div>
+  </aside>
+
+  <!-- Bottom Center Stack: AI Popover + AI Capsule + Fleet Dock -->
+  <div class="bottom-stack">
+    <section class="glass ai-popover hidden" id="aiPopover" aria-label="AI 任务调度对话">
+      <div class="ai-pop-head">
+        <div class="row">
+          <span class="ai-spark">✦</span>
+          <strong style="font-size:12.5px" id="aiSessionTitle">新调度对话</strong>
+          <span class="badge unk" id="aiEngineBadge">内置规则引擎</span>
+        </div>
+        <div class="row">
+          <button class="sm ghost" type="button" id="aiOpenHistoryBtn">历史记录</button>
+          <button class="sm ghost" type="button" id="aiNewChatBtn">＋ 新对话</button>
+          <button class="sm ghost" type="button" id="aiCollapseBtn">收起</button>
+        </div>
+      </div>
+      <div class="ai-messages" id="aiMessages"></div>
+      <div class="ai-chips" id="aiChips"></div>
+    </section>
+
+    <form class="glass ai-capsule" id="aiForm">
+      <span class="ai-spark">✦</span>
+      <input id="aiInput" type="text" autocomplete="off"
+        placeholder="自然语言调度任务，如：让两台仿真机巡检 24x12 高度 4 米间距 4 米">
+      <span class="ai-kbd">⌘K</span>
+      <button class="sm ghost" type="button" id="aiHistToggleBtn" title="打开对话历史侧栏">历史</button>
+      <button class="primary sm" type="submit">发送</button>
+    </form>
+
+    <footer class="glass fleet-dock">
+      <div class="fleet-list" id="fleetList"></div>
+      <button id="dockModeBtn" title="切换 3D / 2D">3D / 2D</button>
+      <button id="dockFitBtn">⌖ 定位</button>
+      <button id="dockDrawBtn">标绘</button>
+      <button id="dockFocusBtn">专注</button>
+    </footer>
+  </div>
+
+  <!-- Full-width Network Workspace -->
+  <section class="network hidden" id="networkView">
+    <div class="net-list" id="netListPane">
+      <div class="net-bar">
+        <strong>机群连接与组网</strong>
+        <span class="badge unk" id="netStatTotal"></span>
+        <span class="badge ok" id="netStatOnline"></span>
+        <span class="badge err" id="netStatIssue"></span>
+        <div class="seg" style="margin-left:auto" id="netFilters">
+          <button type="button" data-filter="all" aria-pressed="true">全部</button>
+          <button type="button" data-filter="online" aria-pressed="false">在线</button>
+          <button type="button" data-filter="real" aria-pressed="false">真机</button>
+          <button type="button" data-filter="issue" aria-pressed="false">异常与离线</button>
+        </div>
+        <button class="sm" type="button" id="netBackBtn">← 返回地图</button>
+        <button class="primary sm" type="button" id="netAddBtn">＋ 接入新设备</button>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>代理 / 硬件 ID</th>
+              <th>类型 · 来源 · 适配器</th>
+              <th>在线 · 链路 · 飞控状态</th>
+              <th>模式 / 控制态</th>
+              <th>RTT / 新鲜度</th>
+              <th>Epoch</th>
+              <th>主任务 / 常驻服务</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="netTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="splitter" id="netSplitter" title="拖动调整上下比例"></div>
+    <div class="topology">
+      <div class="topo-caption">
+        <div class="glass">
+          <strong>节点拓扑网图</strong>
+          <span class="muted">拖拽节点排布 · 拖拽空白平移 · 滚轮缩放</span>
+        </div>
+        <div class="glass legend">
+          <span class="good"><i></i>正常</span>
+          <span class="amber"><i></i>悬停 / 清理</span>
+          <span class="bad"><i></i>断连 / 冲突</span>
+          <span><i class="peer-line"></i>协同 / P2P</span>
+        </div>
+      </div>
+      <div class="glass topo-tools">
+        <button class="sm" type="button" id="topoAutoBtn">自动排布</button>
+        <button class="sm" type="button" id="topoFitBtn">居中</button>
+        <button class="sm" type="button" id="topoP2pBtn" aria-pressed="false">P2P 预演</button>
+        <button class="sm" type="button" id="topoZoomOutBtn">−</button>
+        <button class="sm" type="button" id="topoZoomInBtn">+</button>
+        <span class="tool-divider"></span>
+        <button class="sm" type="button" id="topoExpandBtn">全屏网图</button>
+      </div>
+      <div class="topo-graph">
+        <canvas id="topoCanvas" aria-label="机群节点拓扑"></canvas>
+        <div class="glass topo-hover hidden" id="topoHoverCard"></div>
+        <div class="glass topo-card hidden" id="topoCard"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Onboard SSH Push & Deploy Workspace -->
+  <section class="deploy hidden" id="deployView" aria-label="机载端推送与远程部署">
+    <div class="deploy-bar">
+      <strong>机载端推送与远程部署</strong>
+      <span class="badge type">LAN / SSH / rsync</span>
+      <span class="badge unk" id="depConnBadge">SSH 未连接</span>
+      <div class="row" style="margin-left:auto">
+        <span class="muted">预设目标</span>
+        <select id="depTargetPreset"></select>
+        <button class="sm" type="button" id="depBackBtn">← 返回地图</button>
+      </div>
+    </div>
+    <div class="deploy-grid">
+      <div class="deploy-left">
+        <div class="deploy-card">
+          <h3><span>1. 局域网连通性与 SSH</span><span class="badge unk" id="depPingStat">未检测</span></h3>
+          <div class="params-2">
+            <label>机载 IP / 主机<input id="depHost" value="192.168.1.21" placeholder="192.168.1.21"></label>
+            <label>SSH 端口<input id="depPort" type="number" value="22" min="1" max="65535"></label>
+          </div>
+          <div class="row" style="margin:4px 0 8px">
+            <button class="sm" type="button" id="depPingBtn">Ping 检测</button>
+            <small>模拟执行 <code>ping -c 4</code>；尾号 <code>.99</code> 可演示超时</small>
+          </div>
+          <div class="params-2">
+            <label>SSH 用户名<input id="depUser" value="pilot" placeholder="pilot"></label>
+            <label>远端目录<input id="depRemoteDir" value="~/swarmos" placeholder="~/swarmos"></label>
+          </div>
+          <div class="row spread" style="margin-top:6px">
+            <span class="muted" style="font-size:12px">认证方式</span>
+            <div class="seg" id="depAuthSeg">
+              <button type="button" data-auth="key" aria-pressed="true">SSH 密钥</button>
+              <button type="button" data-auth="password" aria-pressed="false">密码</button>
+            </div>
+          </div>
+          <label id="depKeyField">私钥路径<input id="depKeyPath" value="~/.ssh/id_ed25519"></label>
+          <div id="depPassField" class="hidden">
+            <label>SSH 密码<input id="depPass" type="password" autocomplete="off" placeholder="仅用于当前会话连接"></label>
+            <small>密码仅存内存、严禁落盘或打印到日志，生产环境推荐 SSH 密钥。</small>
+          </div>
+          <label>ROS 驱动路线
+            <select id="depRosRoute">
+              <option value="noetic">ROS 1 Noetic (Ubuntu 20.04)</option>
+              <option value="humble">ROS 2 Humble (Ubuntu 22.04)</option>
+              <option value="sim_only">仅仿真 (无 ROS 驱动)</option>
+            </select>
+          </label>
+          <div class="row" style="margin-top:10px">
+            <button class="primary sm" style="flex:1" type="button" id="depConnectBtn">连接并探测机载环境</button>
+            <button class="sm danger" type="button" id="depDisconnectBtn" disabled>断开</button>
+          </div>
+        </div>
+
+        <div class="deploy-card">
+          <h3><span>2. Agent 包推送与配置</span></h3>
+          <div class="seg" id="depModeSeg" style="width:100%;display:grid;grid-template-columns:repeat(3,1fr);margin-bottom:8px">
+            <button type="button" data-dmode="full" aria-pressed="true">完整 Agent 包</button>
+            <button type="button" data-dmode="pkg" aria-pressed="false">增量算法包</button>
+            <button type="button" data-dmode="yaml" aria-pressed="false">仅 agent.yaml</button>
+          </div>
+          <label id="depPkgField" class="hidden">选择算法包
+            <select id="depPkgSelect"></select>
+          </label>
+          <div class="params-2">
+            <label>绑定 Agent ID<input id="depAgentId" value="agt-uav01" placeholder="agt-uav01"></label>
+            <label>地面 WebSocket<input id="depGroundWs" value="ws://192.168.1.10:8765"></label>
+          </div>
+          <label class="inline"><input type="checkbox" id="depOptYaml" checked><span>生成并同步 <code>configs/agent.yaml</code>（<code>umask 077</code>，不含地面私钥）</span></label>
+          <label class="inline"><input type="checkbox" id="depOptPip" checked><span>推送后执行 Conda 可编辑安装（<code>pip install --no-deps -e</code>）</span></label>
+          <label class="inline"><input type="checkbox" id="depOptRosBuild"><span>编译 ROS 驱动工作区（<code>catkin_make / colcon build</code>）</span></label>
+          <label class="inline"><input type="checkbox" id="depOptStart"><span>推送完成后启动 <code>swarm_agent</code> 进程</span></label>
+          <div class="row" style="margin-top:10px">
+            <button class="primary wide" style="flex:1" type="button" id="depPushBtn">开始局域网推送部署</button>
+            <button class="danger sm" type="button" id="depAbortBtn" disabled>中止</button>
+          </div>
+          <small style="display:block;margin-top:6px">离线设计原型：模拟真实 <code>ssh / rsync</code> 流程，不会发起真实网络请求。</small>
+        </div>
+      </div>
+
+      <div class="deploy-right">
+        <div class="deploy-card" style="flex:none">
+          <h3><span>实时推送进度</span><span class="mono cyan" id="depProgPct">0%</span></h3>
+          <div class="pipe-5" id="depPipeline">
+            <div class="pipe-step" data-step="0">1. 连通/SSH</div>
+            <div class="pipe-step" data-step="1">2. 环境权限</div>
+            <div class="pipe-step" data-step="2">3. rsync 推送</div>
+            <div class="pipe-step" data-step="3">4. 配置与依赖</div>
+            <div class="pipe-step" data-step="4">5. 校验就绪</div>
+          </div>
+          <div class="progress-track" style="height:7px"><div class="progress-fill" id="depProgFill" style="width:0%"></div></div>
+          <div class="row spread" style="margin-top:4px">
+            <small class="mono" id="depProgDetail">等待开始推送…</small>
+            <small class="mono muted" id="depProgMeta">速率 — · 耗时 0.0s</small>
+          </div>
+          <div class="sec" style="margin-top:10px;padding-top:9px">
+            <h3 style="margin-bottom:6px"><span>机载端快捷命令</span><span class="muted" style="font-weight:400">需先连接 SSH</span></h3>
+            <div class="row wrap" id="depQuickCmds">
+              <button class="sm" type="button" data-qcmd="probe">环境自检</button>
+              <button class="sm" type="button" data-qcmd="serial">串口与 UDS</button>
+              <button class="sm" type="button" data-qcmd="bridge">启动 ROS Bridge</button>
+              <button class="sm" type="button" data-qcmd="start_agent">启动 Agent</button>
+              <button class="sm" type="button" data-qcmd="ros_state">查 /drone/state</button>
+              <button class="sm hold" type="button" data-qcmd="stop_agent">停止 Agent</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="term-card">
+          <div class="term-head">
+            <div class="row">
+              <span class="dot" id="depTermDot" style="color:#64748b"></span>
+              <strong class="mono" style="font-size:12px" id="depTermPrompt">pilot@192.168.1.21:~/swarmos</strong>
+              <span class="badge unk" id="depTermState">离线终端</span>
+            </div>
+            <div class="row">
+              <button class="sm" type="button" id="depCopyCmdBtn">复制部署脚本</button>
+              <button class="sm ghost" type="button" id="depClearTermBtn">清屏</button>
+            </div>
+          </div>
+          <div class="term-out" id="depTermOut"></div>
+          <form class="term-form" id="depTermForm">
+            <span class="term-ps1">$</span>
+            <input id="depTermInput" autocomplete="off" placeholder="输入机载电脑命令，如 hostname -I / id -nG / ls ~/swarmos / ps aux | grep swarm / help">
+            <button class="primary sm" type="submit">执行</button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Device Modal -->
+  <div class="modal-shade hidden" id="deviceModalShade">
+    <form class="modal" id="deviceModal" role="dialog" aria-modal="true" aria-label="设备配置">
+      <div class="panel-head">
+        <h2 id="devModalTitle">接入新设备</h2>
+        <button class="ghost sm" type="button" id="devModalClose">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="params-2">
+          <label>代理 ID (agent_id)<input id="devAgentId" required placeholder="agt-uav03"></label>
+          <label>硬件 ID (device_id)<input id="devDeviceId" placeholder="dev-px4-03"></label>
+          <label>设备类型 (device_type)
+            <select id="devType">
+              <option value="uav">uav · 无人机</option>
+              <option value="ugv">ugv · 无人车 (预留)</option>
+              <option value="quadruped">quadruped · 机器狗 (预留)</option>
+              <option value="lidar">lidar · 雷达站 (预留)</option>
+            </select>
+          </label>
+          <label>来源 (source_type)
+            <select id="devSource">
+              <option value="sim">sim · 仿真</option>
+              <option value="real">real · 真机</option>
+            </select>
+          </label>
+        </div>
+        <label>设备 Token <span class="muted" id="devTokenHint"></span>
+          <div class="row" style="margin-top:4px">
+            <input id="devToken" type="password" style="margin:0" placeholder="输入或随机生成非空 ASCII Token">
+            <button type="button" class="sm" id="devGenToken">随机生成</button>
+          </div>
+        </label>
+        <div class="row spread" style="margin-top:12px">
+          <strong style="font-size:12px">agent.yaml 配置预览</strong>
+          <div class="row">
+            <div class="seg" id="devYamlMode">
+              <button type="button" data-yaml="sim" aria-pressed="true">仿真配置</button>
+              <button type="button" data-yaml="px4" aria-pressed="false">真机 PX4</button>
+            </div>
+            <button type="button" class="sm" id="devCopyYaml">复制</button>
+          </div>
+        </div>
+        <pre id="devYamlPre"></pre>
+        <small>严格对齐 M1 A.2 #3–4 接口字段，不上传多余 endpoint 字段；设备 token 绝不回显。</small>
+      </div>
+      <div class="modal-foot">
+        <span id="devModalStatus" class="good" style="margin-right:auto;font-size:12px"></span>
+        <button type="button" class="sm" id="devModalCancel">取消</button>
+        <button type="submit" class="primary sm">保存配置</button>
+      </div>
+    </form>
+  </div>
+</main>
+
+<script>
+(() => {
+'use strict';
+
+// ---------- Utils ----------
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => Array.from(document.querySelectorAll(s));
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = (v, d = 1) => (v == null || !Number.isFinite(v) ? '—' : v.toFixed(d));
+const uid = (p) => p + '-' + Math.random().toString(16).slice(2, 10);
+const nowMs = () => Date.now();
+const timeStr = (ms) => new Date(ms).toLocaleTimeString('zh-CN', { hour12: false });
+const clone = (o) => JSON.parse(JSON.stringify(o));
+const safeGet = (k, fallback = null) => { try { const v = window.localStorage.getItem(k); return v == null ? fallback : v; } catch { return fallback; } };
+const safeSet = (k, v) => { try { window.localStorage.setItem(k, v); } catch {} };
+function drawRoundRect(c, x, y, w, h, r) {
+  if (typeof c.roundRect === 'function') { c.roundRect(x, y, w, h, r); return; }
+  const rr = Math.min(r, w / 2, h / 2);
+  c.moveTo(x + rr, y);
+  c.arcTo(x + w, y, x + w, y + h, rr);
+  c.arcTo(x + w, y + h, x, y + h, rr);
+  c.arcTo(x, y + h, x, y, rr);
+  c.arcTo(x, y, x + w, y, rr);
+  c.closePath();
+}
+
+// ---------- Package Catalog (mirrors M1 + proposed package_catalog) ----------
+const CATALOG = {
+  'pkg.patrol.dual_area': {
+    package_id: 'pkg.patrol.dual_area', name: '双机协同区域巡检 (C1)', version: '0.1.0',
+    kind: 'main_task', decision_mode: 'hybrid', spatial_type: 'polygon',
+    manifest_hash: 'sha256:8f41c2d0a9e3b511',
+    component_hashes: { ground: 'sha256:31a7e9b2c401d8f2', agent: 'sha256:6b20f4e812c9a73d' },
+    required_capabilities: ['control.basic', 'control.l2_waypoint', 'vision.target_detect', 'telemetry.pose'],
+    provided_capabilities: [],
+    default_params: { lane_spacing_m: 4.0, alt_rel_m: 3.0 },
+  },
+  'pkg.template.minimal_centralized': {
+    package_id: 'pkg.template.minimal_centralized', name: '纯集中式最小模板', version: '0.1.0',
+    kind: 'main_task', decision_mode: 'centralized', spatial_type: 'none',
+    manifest_hash: 'sha256:1c20b7a4f38290de',
+    component_hashes: { ground: 'sha256:9d5e10fa823b441c' },
+    required_capabilities: ['control.basic', 'telemetry.pose'],
+    provided_capabilities: [],
+    default_params: {},
+  },
+  'pkg.template.minimal_distributed': {
+    package_id: 'pkg.template.minimal_distributed', name: '纯分布式协同模板', version: '0.1.0',
+    kind: 'main_task', decision_mode: 'distributed', spatial_type: 'none',
+    manifest_hash: 'sha256:55be30a18f40cc22',
+    component_hashes: { agent: 'sha256:20df8814bc37ea10' },
+    required_capabilities: ['telemetry.pose'],
+    provided_capabilities: [],
+    default_params: {},
+  },
+  'pkg.template.minimal_hybrid': {
+    package_id: 'pkg.template.minimal_hybrid', name: '混合式最小模板', version: '0.1.0',
+    kind: 'main_task', decision_mode: 'hybrid', spatial_type: 'none',
+    manifest_hash: 'sha256:a77c09b3e1f2d455',
+    component_hashes: { ground: 'sha256:73a2c8e1440d9b6f', agent: 'sha256:44e9b1c2007f3a81' },
+    required_capabilities: ['telemetry.pose'],
+    provided_capabilities: [],
+    default_params: {},
+  },
+  'pkg.template.minimal_service': {
+    package_id: 'pkg.template.minimal_service', name: '目标检测常驻服务 (10 Hz)', version: '0.1.0',
+    kind: 'service', decision_mode: null, spatial_type: 'none',
+    manifest_hash: 'sha256:c1094e2a773bd805',
+    component_hashes: { agent: 'sha256:d458a1c9220e7b11' },
+    required_capabilities: ['telemetry.pose'],
+    provided_capabilities: ['vision.target_detect'],
+    default_params: {},
+  },
+  'pkg.builtin.waypoint': {
+    package_id: 'pkg.builtin.waypoint', name: '航点跟踪原语 (L2)', version: '1.0.0',
+    kind: 'primitive', decision_mode: null, spatial_type: 'none',
+    manifest_hash: 'sha256:7e31f6c4902ab184',
+    component_hashes: { agent: 'sha256:e019c5b7113da422' },
+    required_capabilities: ['control.l1_position'],
+    provided_capabilities: ['control.l2_waypoint'],
+    default_params: {},
+  },
+  'pkg.template.minimal_primitive': {
+    package_id: 'pkg.template.minimal_primitive', name: '定点保持演示原语', version: '0.1.0',
+    kind: 'primitive', decision_mode: null, spatial_type: 'none',
+    manifest_hash: 'sha256:41f8d3b0982ce710',
+    component_hashes: { agent: 'sha256:b3291a0d65f82c44' },
+    required_capabilities: ['control.l1_position', 'telemetry.pose'],
+    provided_capabilities: ['control.l2_demo'],
+    default_params: {},
+  },
+};
+
+function makeInstalled(ids, activePrimitives = [], hashOverride = {}) {
+  return ids.map((id) => {
+    const p = CATALOG[id];
+    const hashes = { ...p.component_hashes };
+    if (hashOverride[id]) hashes.agent = hashOverride[id];
+    return {
+      package_id: p.package_id, version: p.version, kind: p.kind,
+      manifest_hash: p.manifest_hash, component_hashes: hashes,
+      active_as_primitive: activePrimitives.includes(id),
+      provided_capabilities: [...p.provided_capabilities],
+      components: ['agent'],
+    };
+  });
+}
+
+// ---------- Initial Realistic State ----------
+const SAMPLE_POLY = [
+  { x_e_m: -12, y_n_m: -6 },
+  { x_e_m: 12, y_n_m: -6 },
+  { x_e_m: 12, y_n_m: 6 },
+  { x_e_m: -12, y_n_m: 6 },
+];
+
+const state = {
+  theme: 'dark',
+  mode: '3d',
+  drawer: null, // 'mission' | 'services' | 'events' | 'network' | 'ai-history' | null
+  selected: 'agt-uav01',
+  follow: null,
+  focus: false,
+  warnings: [],
+  toast: null,
+  toastTimer: null,
+  groundUrl: 'http://127.0.0.1:8765',
+  operatorToken: 'replace-with-operator-token',
+  eventsFilter: 'all',
+  eventsSource: 'all',
+  netFilter: 'all',
+  netSplit: 42,
+  netFull: false,
+  topoManual: (() => { try { const v = JSON.parse(safeGet('swarmos_v5_topo_manual', '{}')); return v && typeof v === 'object' ? v : {}; } catch { return {}; } })(),
+  topoCam: null, // { center: { x, y }, zoom } | null (auto-fit)
+  topoP2p: false,
+  topoSelected: null, // { id, kind: 'Ground'|'Agent'|'Device' } | null
+  topoHover: null, // { id, kind, x, y } | null
+  // Mission builder
+  missionPkg: 'pkg.patrol.dual_area',
+  missionParticipants: ['agt-sim01', 'agt-sim02'],
+  missionFrame: 'LOCAL_ENU',
+  missionParams: { lane_spacing_m: 4.0, alt_rel_m: 3.0 },
+  missionPoly: clone(SAMPLE_POLY),
+  missionBoard: false,
+  missionBoardOverride: null,
+  // Drawing
+  drawing: null, // { points: [{x,y}], cursor: {x,y}|null, returnTo: 'mission'|'ai' }
+  previewOverlay: null, // { points: [{x,y}], label: string }
+  // AI
+  aiOpen: false,
+  aiProvider: safeGet('swarmos_ai_provider', 'local'),
+  aiLlmCfg: { endpoint: '', model: 'gpt-4o-mini', apiKey: '' },
+  aiActiveSessionId: null,
+  aiSessions: [],
+  // Run state
+  currentMainRun: null,
+  activeServices: {},
+  simAnim: null,
+  // Deploy (LAN SSH / rsync)
+  deploy: {
+    targetPreset: 'agt-uav01',
+    host: '192.168.1.21',
+    port: 22,
+    user: 'pilot',
+    remoteDir: '~/swarmos',
+    authMode: 'key',
+    keyPath: '~/.ssh/id_ed25519',
+    password: '',
+    rosRoute: 'noetic',
+    mode: 'full',
+    pkgId: 'pkg.patrol.dual_area',
+    agentId: 'agt-uav01',
+    groundWs: 'ws://192.168.1.10:8765',
+    pingStatus: 'idle', // 'idle'|'running'|'ok'|'fail'
+    pingText: '未检测',
+    connected: false,
+    connecting: false,
+    pushing: false,
+    abortRequested: false,
+    step: -1,
+    stepFailed: -1,
+    progress: 0,
+    detail: '等待开始推送…',
+    speed: '—',
+    elapsedS: 0,
+    agentProcRunning: false,
+    bridgeProcRunning: false,
+    logs: [
+      { cls: 'dim', text: '# SwarmOS 机载推送与 SSH 终端（离线原型模拟）' },
+      { cls: 'dim', text: '# 1) 先点击「Ping 检测」确认局域网可达；2) 点击「连接并探测机载环境」；3) 执行推送部署。' },
+      { cls: 'dim', text: '# 提示：将 IP 改为尾号 .99（如 192.168.1.99）可演示 Ping 超时失败路径。' },
+    ],
+  },
+  // Fleet
+  agents: {
+    'agt-sim01': {
+      agent_id: 'agt-sim01', device_id: 'dev-sim01', device_type: 'uav', source_type: 'sim', adapter_type: 'sim',
+      agent_online: true, device_connected: true, telemetry_freshness: 'FRESH',
+      control_state: 'IDLE', context_epoch: 1, reconciling: false, conflict: false, rtt_ms: 4.2,
+      effective_capabilities: ['control.basic', 'control.l1_position', 'control.l1_velocity', 'telemetry.pose'],
+      installed_packages: makeInstalled(['pkg.patrol.dual_area', 'pkg.template.minimal_distributed', 'pkg.template.minimal_hybrid', 'pkg.template.minimal_service', 'pkg.builtin.waypoint', 'pkg.template.minimal_primitive']),
+      telemetry: {
+        session_id: 'ses-sim01-1', sample_seq: 142, rel_alt_m: 0.0, z_up_m: null, battery_percent: 96.4,
+        armed: false, in_air: false, flight_mode: 'IDLE', rc_override: false,
+        enu_pose: { x_e_m: -15, y_n_m: -3, z_rel_m: 0, yaw_rad: 0.1 },
+        enu_vel: { vx_e_mps: 0, vy_n_mps: 0, vz_u_mps: 0 },
+        flight_health: { flight_phase: 'ground', landed: true, offboard: false, armable: true, local_position_ok: true, global_position_ok: true, home_position_ok: true, failsafe: null },
+      },
+      tracks: [{ x: -15, y: -3, z: 0 }],
+    },
+    'agt-sim02': {
+      agent_id: 'agt-sim02', device_id: 'dev-sim02', device_type: 'uav', source_type: 'sim', adapter_type: 'sim',
+      agent_online: true, device_connected: true, telemetry_freshness: 'FRESH',
+      control_state: 'IDLE', context_epoch: 1, reconciling: false, conflict: false, rtt_ms: 5.8,
+      effective_capabilities: ['control.basic', 'control.l1_position', 'control.l1_velocity', 'telemetry.pose'],
+      installed_packages: makeInstalled(['pkg.patrol.dual_area', 'pkg.template.minimal_distributed', 'pkg.template.minimal_hybrid', 'pkg.template.minimal_service', 'pkg.builtin.waypoint', 'pkg.template.minimal_primitive']),
+      telemetry: {
+        session_id: 'ses-sim02-1', sample_seq: 138, rel_alt_m: 0.0, z_up_m: null, battery_percent: 93.1,
+        armed: false, in_air: false, flight_mode: 'IDLE', rc_override: false,
+        enu_pose: { x_e_m: 15, y_n_m: -3, z_rel_m: 0, yaw_rad: 3.04 },
+        enu_vel: { vx_e_mps: 0, vy_n_mps: 0, vz_u_mps: 0 },
+        flight_health: { flight_phase: 'ground', landed: true, offboard: false, armable: true, local_position_ok: true, global_position_ok: true, home_position_ok: true, failsafe: null },
+      },
+      tracks: [{ x: 15, y: -3, z: 0 }],
+    },
+    'agt-uav01': {
+      agent_id: 'agt-uav01', device_id: 'dev-px4-01', device_type: 'uav', source_type: 'real', adapter_type: 'px4_bridge',
+      agent_online: true, device_connected: true, telemetry_freshness: 'FRESH',
+      control_state: 'HOLDING', context_epoch: 3, reconciling: false, conflict: false, rtt_ms: 14.6,
+      effective_capabilities: ['control.basic', 'control.l1_velocity', 'telemetry.pose'],
+      installed_packages: makeInstalled(['pkg.patrol.dual_area', 'pkg.template.minimal_service', 'pkg.builtin.waypoint']),
+      telemetry: {
+        session_id: 'ses-px4-01-2', sample_seq: 884, rel_alt_m: 2.8, z_up_m: null, battery_percent: 78.2,
+        armed: true, in_air: true, flight_mode: 'HOLD', rc_override: false,
+        enu_pose: { x_e_m: -4.5, y_n_m: 9.5, z_rel_m: 2.8, yaw_rad: 1.57 },
+        enu_vel: { vx_e_mps: 0, vy_n_mps: 0, vz_u_mps: 0 },
+        flight_health: { flight_phase: 'airborne', landed: false, offboard: false, armable: true, local_position_ok: true, global_position_ok: true, home_position_ok: true, failsafe: null },
+      },
+      tracks: [{ x: -7, y: 8.5, z: 2.4 }, { x: -5.8, y: 9.1, z: 2.7 }, { x: -4.5, y: 9.5, z: 2.8 }],
+    },
+    'agt-uav02': {
+      agent_id: 'agt-uav02', device_id: 'dev-px4-02', device_type: 'uav', source_type: 'real', adapter_type: 'px4_bridge',
+      agent_online: true, device_connected: false, telemetry_freshness: 'STALE',
+      control_state: 'DETACHED', context_epoch: 2, reconciling: false, conflict: false, rtt_ms: 38.4,
+      effective_capabilities: ['control.basic', 'control.l1_velocity', 'telemetry.pose'],
+      installed_packages: makeInstalled(['pkg.patrol.dual_area', 'pkg.builtin.waypoint'], [], { 'pkg.patrol.dual_area': 'sha256:deadbeef00009999' }),
+      telemetry: {
+        session_id: 'ses-px4-02-1', sample_seq: 512, rel_alt_m: 1.2, z_up_m: null, battery_percent: 61.5,
+        armed: false, in_air: false, flight_mode: 'POSCTL', rc_override: true,
+        enu_pose: { x_e_m: 9.5, y_n_m: 10.2, z_rel_m: 1.2, yaw_rad: -0.9 },
+        enu_vel: { vx_e_mps: 0, vy_n_mps: 0, vz_u_mps: 0 },
+        flight_health: { flight_phase: 'ground', landed: true, offboard: false, armable: null, local_position_ok: null, global_position_ok: null, home_position_ok: null, failsafe: null },
+      },
+      tracks: [{ x: 11.2, y: 9.4, z: 1.5 }, { x: 9.5, y: 10.2, z: 1.2 }],
+    },
+  },
+  events: [],
+};
+
+// Seed events
+function pushEvent(code, severity, source, title, detail = null, run_id = null) {
+  state.events.push({ event_id: uid('evt'), timestamp_ms: nowMs(), severity, source, run_id, code, title, detail });
+  if (state.events.length > 500) state.events.shift();
+}
+pushEvent('AGENT_ONLINE', 'INFO', 'agt-sim01', '仿真代理上线 · FRESH');
+pushEvent('AGENT_ONLINE', 'INFO', 'agt-sim02', '仿真代理上线 · FRESH');
+pushEvent('HOLD_CONFIRMED', 'WARN', 'agt-uav01', '真机处于悬停保护态，待操作员确认恢复');
+pushEvent('ROS_STATE_STALE', 'CRITICAL', 'agt-uav02', '超过 1.5 s 未收到 /drone/state 新样本');
+pushEvent('RC_OVERRIDE', 'CRITICAL', 'agt-uav02', '检测到切入 POSCTL，已撤权并禁止自动恢复', { flight_mode: 'POSCTL' });
+
+// ---------- AI Sessions Persistence ----------
+const STORAGE_KEY = 'swarmos_v5_ai_sessions';
+function loadAiSessions() {
+  try {
+    const raw = safeGet(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length) {
+        state.aiSessions = parsed;
+        state.aiActiveSessionId = parsed[0].id;
+        return;
+      }
+    }
+  } catch {}
+  const s1 = {
+    id: uid('chat'), title: '双机巡检演练 · 24×12m', updatedAt: nowMs() - 120000, runId: null,
+    messages: [
+      { id: uid('m'), role: 'user', text: '让 agt-sim01 和 agt-sim02 在 24×12 米区域按 4 米间距、高度 3 米巡检', ts: nowMs() - 125000 },
+      {
+        id: uid('m'), role: 'assistant', ts: nowMs() - 124000,
+        text: '已生成结构化任务草案并同步在 3D 地图高亮预览。请先检查实时预检结果，确认后我才会下发启动。',
+        plan: {
+          package_id: 'pkg.patrol.dual_area', participants: ['agt-sim01', 'agt-sim02'],
+          params: { lane_spacing_m: 4.0, alt_rel_m: 3.0 }, frame: 'LOCAL_ENU',
+          points: clone(SAMPLE_POLY), risk: 'execute',
+        },
+      },
+    ],
+  };
+  const s2 = {
+    id: uid('chat'), title: '机队健康诊断', updatedAt: nowMs() - 600000, runId: null,
+    messages: [
+      { id: uid('m'), role: 'user', text: '检查异常设备', ts: nowMs() - 605000 },
+      { id: uid('m'), role: 'assistant', ts: nowMs() - 604000, text: '发现 2 台需要关注的真机：\n• agt-uav02：ROS_STATE_STALE + RC_OVERRIDE（POSCTL，已撤权，须人工排障）；且 patrol_dual_area 摘要与地面不一致（4003）。\n• agt-uav01：处于 HOLDING（保护态），可确认环境安全后显式 Resume。' },
+    ],
+  };
+  state.aiSessions = [s1, s2];
+  state.aiActiveSessionId = s1.id;
+}
+function saveAiSessions() {
+  safeSet(STORAGE_KEY, JSON.stringify(state.aiSessions.slice(0, 30)));
+}
+loadAiSessions();
+
+function currentSession() {
+  let s = state.aiSessions.find((x) => x.id === state.aiActiveSessionId);
+  if (!s) {
+    s = { id: uid('chat'), title: '新调度对话', updatedAt: nowMs(), runId: null, messages: [] };
+    state.aiSessions.unshift(s);
+    state.aiActiveSessionId = s.id;
+  }
+  return s;
+}
+
+// ---------- Helpers & Preflight Logic ----------
+function eligible(a) {
+  return a && a.agent_online && a.device_connected && !a.conflict && !a.reconciling &&
+    a.telemetry_freshness === 'FRESH' && a.telemetry?.rc_override === false;
+}
+function phrase(a) {
+  if (!a.agent_online) return '离线';
+  if (a.conflict) return '冲突';
+  if (a.reconciling) return '清理中';
+  if (!a.device_connected) return '断连';
+  if (a.telemetry?.rc_override) return '遥控接管';
+  if (a.telemetry_freshness !== 'FRESH') return '遥测过期';
+  return { ACTIVE: '巡航', HOLDING: '悬停', DETACHED: '已撤权', IDLE: '待命' }[a.control_state] || a.control_state;
+}
+function isRunning(run) { return run && ['STARTING', 'RUNNING', 'STOPPING'].includes(run.status); }
+function toast(msg) {
+  state.toast = msg;
+  const el = $('#toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => el.classList.add('hidden'), 3600);
+}
+
+function runPreflight(pkgId, participants, points, params) {
+  const pkg = CATALOG[pkgId];
+  if (!pkg) return { ok: false, error_code: 4001, message: '算法包未注册', missing_capabilities: [], suggested_actions: [] };
+  if (!participants.length) return { ok: false, error_code: 1001, message: '至少选择 1 台参与设备', missing_capabilities: [], suggested_actions: [] };
+  if (pkg.kind === 'main_task' && isRunning(state.currentMainRun)) {
+    return { ok: false, error_code: 5001, message: '已有活跃主任务运行中，请先停止', missing_capabilities: [], suggested_actions: [] };
+  }
+  for (const id of participants) {
+    const a = state.agents[id];
+    if (!a || !a.agent_online) return { ok: false, error_code: 2001, message: id + ' 离线', missing_capabilities: [], suggested_actions: [] };
+    if (a.conflict || a.reconciling) return { ok: false, error_code: 2003, message: id + ' 存在冲突或清理中', missing_capabilities: [], suggested_actions: [] };
+    if (!a.device_connected || a.telemetry_freshness !== 'FRESH') return { ok: false, error_code: 2002, message: id + ' 链路断连或遥测过期', missing_capabilities: [], suggested_actions: [] };
+    if (a.telemetry?.rc_override) return { ok: false, error_code: 2004, message: id + ' 飞手已接管', missing_capabilities: [], suggested_actions: [] };
+    if (pkg.component_hashes.agent) {
+      const inst = a.installed_packages.find((p) => p.package_id === pkgId);
+      if (!inst) return { ok: false, error_code: 4002, message: id + ' 缺少端侧组件', missing_capabilities: [], suggested_actions: [] };
+      if (inst.component_hashes.agent !== pkg.component_hashes.agent) {
+        return { ok: false, error_code: 4003, message: id + ' 同版本源码摘要不一致', missing_capabilities: [], suggested_actions: [] };
+      }
+    }
+  }
+  if (pkg.spatial_type === 'polygon' && (!points || points.length < 3)) {
+    return { ok: false, error_code: 1002, message: '请标绘至少 3 个顶点的多边形区域', missing_capabilities: [], suggested_actions: [] };
+  }
+  const missing = [], suggestions = [];
+  for (const id of participants) {
+    const a = state.agents[id];
+    for (const cap of pkg.required_capabilities) {
+      if (!a.effective_capabilities.includes(cap)) {
+        const provider = Object.values(CATALOG).find((p) => (p.kind === 'service' || p.kind === 'primitive') && p.provided_capabilities.includes(cap));
+        if (!provider) return { ok: false, error_code: 3001, message: `${id} 缺少无提供者的能力 ${cap}`, missing_capabilities: [{ agent_id: id, capability: cap }], suggested_actions: [] };
+        missing.push({ agent_id: id, capability: cap });
+        const action_type = provider.kind === 'service' ? 'start_service' : 'activate_primitive';
+        if (!suggestions.some((s) => s.agent_id === id && s.package_id === provider.package_id)) {
+          suggestions.push({ agent_id: id, package_id: provider.package_id, version: provider.version, action_type, capability: cap });
+        }
+      }
+    }
+  }
+  if (suggestions.length) {
+    return { ok: false, error_code: 3002, locked_enu_origin: null, missing_capabilities: missing, suggested_actions: suggestions, message: '所需能力已预装但未启用，可一键补齐后复检' };
+  }
+  const origin = state.missionFrame === 'WGS84' ? { lat_deg: 32.0603, lon_deg: 118.7969, alt_amsl_m: 18.5 } : null;
+  return { ok: true, error_code: null, locked_enu_origin: origin, missing_capabilities: [], suggested_actions: [], message: '4 步预检全部通过' };
+}
+
+function togglePrimitive(agentId, pkgId, enabled) {
+  const a = state.agents[agentId];
+  if (!a) return;
+  if (isRunning(state.currentMainRun) && state.currentMainRun.participants[agentId]) {
+    toast('5001 · 主任务运行中禁止切换原语');
+    return false;
+  }
+  if (a.telemetry?.in_air) {
+    toast('5001 · 飞行中禁止切换原语');
+    return false;
+  }
+  const inst = a.installed_packages.find((p) => p.package_id === pkgId);
+  if (!inst) return false;
+  inst.active_as_primitive = enabled;
+  if (enabled) {
+    inst.provided_capabilities.forEach((c) => { if (!a.effective_capabilities.includes(c)) a.effective_capabilities.push(c); });
+    pushEvent('PRIMITIVE_ACTIVATED', 'INFO', agentId, `已激活原语 ${pkgId}`);
+  } else {
+    a.effective_capabilities = a.effective_capabilities.filter((c) => !inst.provided_capabilities.includes(c));
+    pushEvent('PRIMITIVE_DEACTIVATED', 'INFO', agentId, `已停用原语 ${pkgId}`);
+  }
+  renderAll();
+  return true;
+}
+
+function startService(pkgId, participants) {
+  if (!participants.length) { toast('请至少选择 1 台在线设备启动服务'); return; }
+  const pkg = CATALOG[pkgId];
+  const runId = 'svc-' + Math.random().toString(16).slice(2, 8);
+  state.activeServices[runId] = {
+    run_id: runId, package_id: pkgId, version: pkg.version, kind: 'service', status: 'RUNNING',
+    participants: Object.fromEntries(participants.map((id) => [id, { status: 'ACTIVE' }])),
+    instances: Object.fromEntries(participants.map((id) => [id, { status: 'RUNNING' }])),
+  };
+  participants.forEach((id) => {
+    const a = state.agents[id];
+    if (!a) return;
+    pkg.provided_capabilities.forEach((c) => { if (!a.effective_capabilities.includes(c)) a.effective_capabilities.push(c); });
+  });
+  pushEvent('RUN_STATUS', 'INFO', 'ground', `常驻服务 ${pkgId} 已启动`, { status: 'RUNNING', participants }, runId);
+  toast(`已启动服务 ${pkgId} (${participants.join(', ')})`);
+  renderAll();
+}
+
+function stopService(runId) {
+  const svc = state.activeServices[runId];
+  if (!svc) return;
+  const pkg = CATALOG[svc.package_id];
+  Object.keys(svc.participants).forEach((id) => {
+    const a = state.agents[id];
+    if (!a) return;
+    a.effective_capabilities = a.effective_capabilities.filter((c) => !pkg.provided_capabilities.includes(c));
+  });
+  delete state.activeServices[runId];
+  pushEvent('CAPABILITY_LOST', 'WARN', 'ground', `常驻服务 ${svc.package_id} 已停止，缓存已清空`, null, runId);
+  toast(`已停止服务 ${svc.package_id}`);
+  renderAll();
+}
+
+function applySuggestions(suggestions) {
+  const serviceGroups = {};
+  for (const s of suggestions) {
+    if (s.action_type === 'activate_primitive') togglePrimitive(s.agent_id, s.package_id, true);
+    else (serviceGroups[s.package_id] ||= []).push(s.agent_id);
+  }
+  for (const [pkgId, ids] of Object.entries(serviceGroups)) {
+    startService(pkgId, [...new Set(ids)]);
+  }
+  toast('已按 C2 建议补齐缺失能力并完成复检');
+  renderAll();
+}
+
+// ---------- Mission Simulation (for patrol_dual_area & templates) ----------
+function planDualPatrol(points, spacing = 4.0) {
+  const xs = points.map((p) => p.x_e_m);
+  const ys = points.map((p) => p.y_n_m);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), midX = (minX + maxX) / 2;
+  const minY = Math.min(...ys), maxY = Math.max(...ys);
+  const makeHalf = (x0, x1) => {
+    const poly = [{ x_e_m: x0, y_n_m: minY }, { x_e_m: x1, y_n_m: minY }, { x_e_m: x1, y_n_m: maxY }, { x_e_m: x0, y_n_m: maxY }];
+    const lanes = Math.max(2, Math.min(8, Math.ceil((maxY - minY) / Math.max(1, spacing))));
+    const path = [];
+    for (let i = 0; i < lanes; i++) {
+      const y = minY + (i + 0.5) * (maxY - minY) / lanes;
+      const m = Math.min(0.6, (x1 - x0) / 5);
+      const ends = i % 2 === 0 ? [x0 + m, x1 - m] : [x1 - m, x0 + m];
+      path.push({ x_e_m: ends[0], y_n_m: y }, { x_e_m: ends[1], y_n_m: y });
+    }
+    return { poly, path };
+  };
+  return [makeHalf(minX, midX), makeHalf(midX, maxX)];
+}
+
+function startMission(pkgId, participants, points, params) {
+  const chk = runPreflight(pkgId, participants, points, params);
+  if (!chk.ok) {
+    toast(`预检未通过 (${chk.error_code}): ${chk.message}`);
+    return null;
+  }
+  const pkg = CATALOG[pkgId];
+  const runId = 'run-' + new Date().toISOString().slice(11, 19).replace(/:/g, '') + '-' + Math.random().toString(16).slice(2, 6);
+  const hosts = pkg.decision_mode === 'distributed' ? [...participants] : pkg.decision_mode === 'centralized' ? ['ground'] : ['ground', ...participants];
+  const run = {
+    run_id: runId, package_id: pkgId, version: pkg.version, kind: 'main_task',
+    decision_mode: pkg.decision_mode, status: 'STARTING', has_data_gap: false,
+    enu_origin: chk.locked_enu_origin,
+    inputs: { spatial: { frame: state.missionFrame, type: pkg.spatial_type, points: pkg.spatial_type === 'none' ? [] : clone(points) }, params: { ...params } },
+    instances: Object.fromEntries(hosts.map((h) => [h, { status: 'STARTING', progress: 0, message: '初始化中' }])),
+    participants: Object.fromEntries(participants.map((id) => [id, { status: 'ACTIVE', has_data_gap: false, silent_duration_ms: 0 }])),
+    result: null, node_results: {},
+  };
+  state.currentMainRun = run;
+  state.previewOverlay = null;
+  state.missionBoard = true;
+  state.drawer = 'mission';
+  pushEvent('RUN_STATUS', 'INFO', 'ground', `启动主任务 ${pkgId}`, { status: 'STARTING' }, runId);
+
+  if (pkgId === 'pkg.patrol.dual_area' && participants.length >= 2) {
+    const halves = planDualPatrol(points, Number(params.lane_spacing_m || 4));
+    const alt = Number(params.alt_rel_m || 3);
+    const overlays = [];
+    const routes = {};
+    participants.slice(0, 2).forEach((id, i) => {
+      overlays.push({ overlay_id: id + '-poly', source: id, label: id + ' 分区', frame: 'LOCAL_ENU', geometry_type: 'polygon', points: halves[i].poly, color: i === 0 ? '#22d3ee' : '#a78bfa' });
+      overlays.push({ overlay_id: id + '-path', source: id, label: id + ' 航线', frame: 'LOCAL_ENU', geometry_type: 'polyline', points: halves[i].path, color: i === 0 ? '#38bdf8' : '#c084fc' });
+      routes[id] = { waypoints: halves[i].path, idx: 0, detections: 0, alt };
+    });
+    run.overlays = overlays;
+    state.simAnim = { runId, phase: 'starting', t: 0, routes };
+  } else {
+    state.simAnim = { runId, phase: 'starting', t: 0, routes: null };
+  }
+  toast(`主任务 ${runId} 已创建 (STARTING)`);
+  renderAll();
+  return run;
+}
+
+function stopMission() {
+  const run = state.currentMainRun;
+  if (!isRunning(run)) return;
+  run.status = 'STOPPED';
+  Object.keys(run.instances).forEach((h) => { run.instances[h].status = 'STOPPED'; run.instances[h].message = '操作员停止'; });
+  Object.keys(run.participants).forEach((id) => {
+    const a = state.agents[id];
+    if (a && a.control_state === 'ACTIVE') {
+      a.control_state = 'IDLE'; a.telemetry.flight_mode = 'HOLD'; a.telemetry.offboard = false;
+      a.telemetry.flight_health.offboard = false;
+    }
+  });
+  state.simAnim = null;
+  pushEvent('RUN_STATUS', 'WARN', 'ground', `主任务 ${run.package_id} 已停止`, { status: 'STOPPED' }, run.run_id);
+  toast('已触发停止并回收实例');
+  renderAll();
+}
+
+function triggerEmergency(agentIds, action, scope = 'DEVICE') {
+  agentIds.forEach((id) => {
+    const a = state.agents[id];
+    if (!a || !a.agent_online) return;
+    if (action === 'hold') {
+      a.control_state = 'HOLDING'; a.telemetry.flight_mode = 'HOLD';
+      a.telemetry.flight_health.offboard = false;
+      a.telemetry.enu_vel = { vx_e_mps: 0, vy_n_mps: 0, vz_u_mps: 0 };
+      pushEvent('EMERGENCY_DECISION', 'WARN', id, `急停 HOLD · ACCEPTED (${scope})`, { cmd_id: uid('cmd'), outcome: 'ACCEPTED' });
+    } else {
+      a.control_state = 'DETACHED'; a.telemetry.flight_mode = 'LAND'; a.telemetry.in_air = false;
+      a.telemetry.armed = false; a.telemetry.rel_alt_m = 0;
+      if (a.telemetry.enu_pose) a.telemetry.enu_pose.z_rel_m = 0;
+      a.telemetry.flight_health.flight_phase = 'ground'; a.telemetry.flight_health.landed = true;
+      a.telemetry.flight_health.offboard = false;
+      pushEvent('EMERGENCY_DECISION', 'CRITICAL', id, `急停 LAND · ACCEPTED (${scope})，授权已撤`, { cmd_id: uid('cmd'), outcome: 'ACCEPTED' });
+    }
+    if (state.currentMainRun && isRunning(state.currentMainRun) && state.currentMainRun.participants[id]) {
+      state.currentMainRun.participants[id].status = a.control_state;
+      if (action === 'land') stopMission();
+    }
+  });
+  toast(`已向 ${agentIds.join('、')} 下发 ${action.toUpperCase()} (${scope})`);
+  renderAll();
+}
+
+function resumeAgent(id) {
+  const a = state.agents[id];
+  if (!a || a.control_state !== 'HOLDING' || !eligible(a)) {
+    toast(`409 · ${id} 当前不可恢复自主控制`);
+    return;
+  }
+  a.control_state = 'ACTIVE';
+  a.telemetry.flight_mode = a.telemetry.in_air ? 'OFFBOARD' : 'IDLE';
+  if (a.telemetry.in_air) a.telemetry.flight_health.offboard = true;
+  if (state.currentMainRun && state.currentMainRun.participants[id]) state.currentMainRun.participants[id].status = 'ACTIVE';
+  pushEvent('PARTICIPANT_STATE_CHANGED', 'INFO', id, '已显式恢复自主控制 (ACTIVE)');
+  toast(`${id} 已恢复自主控制`);
+  renderAll();
+}
+
+// ---------- 8 Hz Simulation Tick ----------
+setInterval(() => {
+  // Subtle alive jitter for online fresh drones
+  Object.values(state.agents).forEach((a) => {
+    if (a.agent_online && a.device_connected && a.telemetry_freshness === 'FRESH') {
+      a.telemetry.sample_seq += 1;
+      a.rtt_ms = Math.max(2.0, +(a.rtt_ms + (Math.random() - 0.5) * 0.4).toFixed(1));
+    }
+  });
+
+  const anim = state.simAnim;
+  const run = state.currentMainRun;
+  if (anim && run && run.run_id === anim.runId) {
+    anim.t += 0.125;
+    if (anim.phase === 'starting' && anim.t >= 0.75) {
+      anim.phase = 'running';
+      run.status = 'RUNNING';
+      Object.keys(run.instances).forEach((h) => { run.instances[h].status = 'RUNNING'; run.instances[h].message = '执行中'; });
+      Object.keys(run.participants).forEach((id) => {
+        const a = state.agents[id];
+        a.control_state = 'ACTIVE'; a.telemetry.armed = true;
+        if (anim.routes) { a.telemetry.in_air = true; a.telemetry.flight_mode = 'OFFBOARD'; a.telemetry.flight_health.flight_phase = 'taking_off'; a.telemetry.flight_health.landed = false; a.telemetry.flight_health.offboard = true; }
+      });
+      pushEvent('RUN_STATUS', 'INFO', 'ground', `全局放行，主任务进入 RUNNING`, null, run.run_id);
+      renderPanelsOnly();
+    } else if (anim.phase === 'running' && anim.routes) {
+      let allDone = true;
+      for (const [id, r] of Object.entries(anim.routes)) {
+        const a = state.agents[id];
+        const pose = a.telemetry.enu_pose;
+        if (a.control_state === 'HOLDING') { allDone = false; continue; }
+        if (r.idx < r.waypoints.length) {
+          allDone = false;
+          const target = r.waypoints[r.idx];
+          const dx = target.x_e_m - pose.x_e_m;
+          const dy = target.y_n_m - pose.y_n_m;
+          const dz = r.alt - a.telemetry.rel_alt_m;
+          const dist = Math.hypot(dx, dy);
+          if (Math.abs(dz) > 0.1) {
+            a.telemetry.rel_alt_m = +(a.telemetry.rel_alt_m + Math.sign(dz) * Math.min(Math.abs(dz), 0.45)).toFixed(2);
+            pose.z_rel_m = a.telemetry.rel_alt_m;
+            a.telemetry.flight_health.flight_phase = 'taking_off';
+          } else {
+            a.telemetry.flight_health.flight_phase = 'airborne';
+            const step = 0.9;
+            if (dist <= step) { pose.x_e_m = target.x_e_m; pose.y_n_m = target.y_n_m; r.idx++; r.detections += Math.random() < 0.65 ? 1 : 0; }
+            else {
+              pose.x_e_m += (dx / dist) * step;
+              pose.y_n_m += (dy / dist) * step;
+              pose.yaw_rad = Math.atan2(dy, dx);
+            }
+            a.telemetry.enu_vel = { vx_e_mps: +(dx / Math.max(dist, 0.1) * 1.8).toFixed(2), vy_n_mps: +(dy / Math.max(dist, 0.1) * 1.8).toFixed(2), vz_u_mps: 0 };
+          }
+          a.tracks.push({ x: pose.x_e_m, y: pose.y_n_m, z: a.telemetry.rel_alt_m });
+          if (a.tracks.length > 180) a.tracks.shift();
+          const prog = r.idx / r.waypoints.length;
+          run.instances[id].progress = Math.round(prog * 100);
+          run.instances[id].message = `航点 ${r.idx}/${r.waypoints.length} · 检测 ${r.detections}`;
+        } else if (a.telemetry.rel_alt_m > 0.05) {
+          allDone = false;
+          a.telemetry.rel_alt_m = Math.max(0, +(a.telemetry.rel_alt_m - 0.5).toFixed(2));
+          pose.z_rel_m = a.telemetry.rel_alt_m;
+          a.telemetry.flight_health.flight_phase = 'landing';
+          a.tracks.push({ x: pose.x_e_m, y: pose.y_n_m, z: a.telemetry.rel_alt_m });
+        } else {
+          a.telemetry.armed = false; a.telemetry.in_air = false; a.telemetry.flight_mode = 'IDLE';
+          a.telemetry.flight_health.flight_phase = 'ground'; a.telemetry.flight_health.landed = true;
+          a.telemetry.flight_health.offboard = false; a.control_state = 'IDLE';
+          a.telemetry.enu_vel = { vx_e_mps: 0, vy_n_mps: 0, vz_u_mps: 0 };
+          run.instances[id].status = 'SUCCEEDED';
+          run.instances[id].progress = 100;
+          run.node_results[id] = { business_success: true, reported_by: id, summary: '单机巡检并安全落地', metrics: { detection_count: r.detections, land_ok: true } };
+        }
+      }
+      const totalDet = Object.values(anim.routes).reduce((s, r) => s + r.detections, 0);
+      run.instances.ground.message = `累计目标检测 ${totalDet}`;
+      if (allDone) {
+        run.status = 'SUCCEEDED';
+        run.instances.ground.status = 'SUCCEEDED';
+        run.result = {
+          business_success: true, reported_by: 'ground', summary: '双机巡检完成，全部安全落地',
+          metrics: { total_agents: 2, succeeded_agents: 2, detection_count: totalDet },
+          overlays: run.overlays,
+        };
+        state.simAnim = null;
+        pushEvent('RUN_STATUS', 'INFO', 'ground', `任务成功结束 · 检测 ${totalDet} 次`, { business_success: true }, run.run_id);
+        toast(`巡检完成！business_success=true，累计检测 ${totalDet}`);
+        renderAll();
+      } else {
+        renderLiveText();
+      }
+    } else if (anim.phase === 'running' && !anim.routes && anim.t >= 2.2) {
+      run.status = 'SUCCEEDED';
+      Object.keys(run.instances).forEach((h) => {
+        run.instances[h].status = 'SUCCEEDED'; run.instances[h].progress = 100; run.instances[h].message = '已完成';
+        run.node_results[h] = { business_success: true, reported_by: h, summary: '模板闭环成功', metrics: { ok: true } };
+      });
+      Object.keys(run.participants).forEach((id) => { state.agents[id].control_state = 'IDLE'; });
+      run.result = { business_success: true, reported_by: Object.keys(run.instances)[0], summary: '模板任务运行成功', metrics: { total_agents: Object.keys(run.participants).length, succeeded_agents: Object.keys(run.participants).length } };
+      state.simAnim = null;
+      pushEvent('RUN_STATUS', 'INFO', 'ground', `模板 ${run.package_id} 执行成功`, null, run.run_id);
+      toast(`${run.package_id} 执行成功`);
+      renderAll();
+    }
+  } else {
+    renderLiveText();
+  }
+}, 125);
+
+// ---------- 3D/2D Interactive ENU Map Engine ----------
+const mapCanvas = $('#mapCanvas');
+const ctx = mapCanvas.getContext('2d');
+const cam = { cx: 1.5, cy: 1.5, zoom: 15.5, yaw: 0, pitch: 0.78 }; // 3D default: North (+Y) up, East (+X) right
+let hitPoints = [];
+
+function resizeCanvas(c) {
+  const r = c.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  if (c.width !== Math.round(r.width * dpr) || c.height !== Math.round(r.height * dpr)) {
+    c.width = Math.round(r.width * dpr);
+    c.height = Math.round(r.height * dpr);
+  }
+  return { w: r.width, h: r.height, dpr };
+}
+
+function project(x, y, z, w, h) {
+  const dx = x - cam.cx, dy = y - cam.cy;
+  if (state.mode === '2d') {
+    return { sx: w / 2 + dx * cam.zoom, sy: h / 2 - dy * cam.zoom, s: 1, depth: 0 };
+  }
+  const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw);
+  const rx = dx * cy + dy * sy;      // 屏幕向右（yaw=0 时为 +E）
+  const ry = -dx * sy + dy * cy;     // 屏幕纵深向前（yaw=0 时为 +N）
+  const el = cam.pitch;              // 相机仰角
+  const cp = Math.cos(el), sp = Math.sin(el);
+  const dist = 68;
+  // 右手 ENU 透视：越靠北 (+Y) depth 越大、缩放越小，高度 (+Z) 向上抬升
+  const depth = Math.max(14, dist + ry * cp - z * sp);
+  const persp = dist / depth;
+  const scale = cam.zoom * persp;
+  const up = ry * sp + z * cp;
+  return {
+    sx: w / 2 + rx * scale,
+    sy: h / 2 - up * scale + 28,
+    s: persp,
+    depth,
+  };
+}
+window.__swarmMapProbe = (x, y, z) => {
+  const r = mapCanvas.getBoundingClientRect();
+  return project(x, y, z, r.width, r.height);
+};
+
+function screenToEnuGround(sx, sy, w, h) {
+  if (state.mode === '2d') {
+    return { x: (sx - w / 2) / cam.zoom + cam.cx, y: -(sy - h / 2) / cam.zoom + cam.cy };
+  }
+  // Approximate ray-plane z=0 inverse via Newton steps
+  let x = cam.cx, y = cam.cy;
+  for (let i = 0; i < 6; i++) {
+    const p = project(x, y, 0, w, h);
+    const px = project(x + 0.2, y, 0, w, h);
+    const py = project(x, y + 0.2, 0, w, h);
+    const j00 = (px.sx - p.sx) / 0.2, j01 = (py.sx - p.sx) / 0.2;
+    const j10 = (px.sy - p.sy) / 0.2, j11 = (py.sy - p.sy) / 0.2;
+    const det = j00 * j11 - j01 * j10;
+    if (Math.abs(det) < 1e-5) break;
+    const ex = sx - p.sx, ey = sy - p.sy;
+    x += (ex * j11 - ey * j01) / det;
+    y += (-ex * j10 + ey * j00) / det;
+  }
+  return { x: Math.max(-80, Math.min(80, x)), y: Math.max(-80, Math.min(80, y)) };
+}
+
+function drawMap() {
+  try {
+  const { w, h, dpr } = resizeCanvas(mapCanvas);
+  if (!w || !h) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const followA = state.follow ? state.agents[state.follow] : null;
+  if (followA?.telemetry?.enu_pose) {
+    cam.cx += (followA.telemetry.enu_pose.x_e_m - cam.cx) * 0.12;
+    cam.cy += (followA.telemetry.enu_pose.y_n_m - cam.cy) * 0.12;
+  }
+
+  const cs = getComputedStyle($('#app'));
+  const gridCol = cs.getPropertyValue('--grid').trim();
+  const gridMajor = cs.getPropertyValue('--grid-major').trim();
+  const muted = cs.getPropertyValue('--muted').trim();
+  const textCol = cs.getPropertyValue('--text').trim();
+
+  // Ground grid
+  const extent = 30, step = 3;
+  for (let v = -extent; v <= extent; v += step) {
+    const major = v % 15 === 0;
+    ctx.strokeStyle = major ? gridMajor : gridCol;
+    ctx.lineWidth = major ? 1.2 : 1;
+    let a = project(v, -extent, 0, w, h), b = project(v, extent, 0, w, h);
+    ctx.beginPath(); ctx.moveTo(a.sx, a.sy); ctx.lineTo(b.sx, b.sy); ctx.stroke();
+    a = project(-extent, v, 0, w, h); b = project(extent, v, 0, w, h);
+    ctx.beginPath(); ctx.moveTo(a.sx, a.sy); ctx.lineTo(b.sx, b.sy); ctx.stroke();
+  }
+
+  // ENU axes
+  const o = project(0, 0, 0, w, h);
+  const ex = project(6, 0, 0, w, h), ny = project(0, 6, 0, w, h);
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = '#ef4444aa'; ctx.beginPath(); ctx.moveTo(o.sx, o.sy); ctx.lineTo(ex.sx, ex.sy); ctx.stroke();
+  ctx.strokeStyle = '#22c55eaa'; ctx.beginPath(); ctx.moveTo(o.sx, o.sy); ctx.lineTo(ny.sx, ny.sy); ctx.stroke();
+  ctx.font = '600 10px ui-monospace,monospace';
+  ctx.fillStyle = '#ef4444'; ctx.fillText('E +X', ex.sx + 4, ex.sy + 3);
+  ctx.fillStyle = '#22c55e'; ctx.fillText('N +Y', ny.sx + 4, ny.sy - 2);
+
+  // Saved mission polygon or AI preview polygon
+  const drawPoly = (pts, stroke, fill, dashed = false) => {
+    if (!pts || pts.length < 2) return;
+    ctx.save();
+    if (dashed) ctx.setLineDash([6, 5]);
+    ctx.beginPath();
+    pts.forEach((p, i) => {
+      const sp = project(p.x_e_m ?? p.x, p.y_n_m ?? p.y, 0.05, w, h);
+      if (i === 0) ctx.moveTo(sp.sx, sp.sy); else ctx.lineTo(sp.sx, sp.sy);
+    });
+    if (pts.length >= 3) ctx.closePath();
+    if (fill && pts.length >= 3) { ctx.fillStyle = fill; ctx.fill(); }
+    ctx.strokeStyle = stroke; ctx.lineWidth = 2; ctx.stroke();
+    ctx.restore();
+  };
+
+  if (state.previewOverlay) {
+    drawPoly(state.previewOverlay.points, '#22d3ee', 'rgba(34,211,238,0.12)', true);
+  } else if (CATALOG[state.missionPkg]?.spatial_type === 'polygon' && state.missionPoly.length >= 3) {
+    drawPoly(state.missionPoly, 'rgba(59,130,246,0.65)', 'rgba(59,130,246,0.08)', true);
+  }
+
+  // Active run overlays (sub-areas + boustrophedon paths)
+  const run = state.currentMainRun;
+  if (run?.overlays) {
+    for (const ov of run.overlays) {
+      if (ov.geometry_type === 'polygon') {
+        drawPoly(ov.points, ov.color, ov.color + '20', false);
+      } else {
+        ctx.save();
+        ctx.beginPath();
+        ov.points.forEach((p, i) => {
+          const sp = project(p.x_e_m, p.y_n_m, Number(run.inputs.params.alt_rel_m || 3), w, h);
+          if (i === 0) ctx.moveTo(sp.sx, sp.sy); else ctx.lineTo(sp.sx, sp.sy);
+        });
+        ctx.strokeStyle = ov.color; ctx.lineWidth = 1.8; ctx.setLineDash([4, 3]); ctx.stroke();
+        ctx.restore();
+      }
+    }
+  }
+
+  // Peer coordination links between selected mission participants
+  const group = (isRunning(run) ? Object.keys(run.participants) : state.missionParticipants)
+    .map((id) => state.agents[id]).filter((a) => a && a.telemetry?.enu_pose);
+  if (group.length >= 2) {
+    ctx.save();
+    ctx.strokeStyle = 'rgba(59,130,246,0.45)';
+    ctx.setLineDash([5, 6]); ctx.lineWidth = 1.3;
+    for (let i = 1; i < group.length; i++) {
+      const p1 = group[0].telemetry.enu_pose, p2 = group[i].telemetry.enu_pose;
+      const a = project(p1.x_e_m, p1.y_n_m, group[0].telemetry.rel_alt_m, w, h);
+      const b = project(p2.x_e_m, p2.y_n_m, group[i].telemetry.rel_alt_m, w, h);
+      ctx.beginPath(); ctx.moveTo(a.sx, a.sy); ctx.lineTo(b.sx, b.sy); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // Active drawing draft
+  if (state.drawing) {
+    const pts = [...state.drawing.points];
+    if (state.drawing.cursor) pts.push(state.drawing.cursor);
+    drawPoly(pts, '#22d3ee', 'rgba(34,211,238,0.16)', true);
+    state.drawing.points.forEach((p) => {
+      const sp = project(p.x, p.y, 0.05, w, h);
+      ctx.fillStyle = '#22d3ee'; ctx.beginPath(); ctx.arc(sp.sx, sp.sy, 4.5, 0, Math.PI * 2); ctx.fill();
+    });
+  }
+
+  // Drones & trails (sorted back-to-front by camera depth)
+  hitPoints = [];
+  const agents = Object.values(state.agents)
+    .map((a) => {
+      const pose = a.telemetry?.enu_pose;
+      const d = pose ? project(pose.x_e_m, pose.y_n_m, a.telemetry.rel_alt_m || 0, w, h).depth : 0;
+      return { a, d };
+    })
+    .sort((x, y) => y.d - x.d)
+    .map((x) => x.a);
+  agents.forEach((a) => {
+    const pose = a.telemetry?.enu_pose;
+    if (!pose) return;
+    const alt = a.telemetry.rel_alt_m || 0;
+    const color = !a.agent_online ? '#64748b' : (!a.device_connected || a.telemetry.rc_override || a.control_state === 'DETACHED') ? '#ef4444' : a.control_state === 'HOLDING' ? '#f59e0b' : a.source_type === 'real' ? '#fb923c' : '#22d3ee';
+
+    // Trail
+    if (a.tracks.length > 1) {
+      ctx.beginPath();
+      a.tracks.forEach((pt, i) => {
+        const sp = project(pt.x, pt.y, pt.z, w, h);
+        if (i === 0) ctx.moveTo(sp.sx, sp.sy); else ctx.lineTo(sp.sx, sp.sy);
+      });
+      ctx.strokeStyle = color + '88'; ctx.lineWidth = 2; ctx.stroke();
+    }
+
+    const g = project(pose.x_e_m, pose.y_n_m, 0, w, h);
+    const p = project(pose.x_e_m, pose.y_n_m, alt, w, h);
+
+    // Shadow & altitude drop-line in 3D
+    if (state.mode === '3d' && alt > 0.05) {
+      ctx.save();
+      ctx.strokeStyle = color + '55'; ctx.setLineDash([3, 3]); ctx.lineWidth = 1.2;
+      ctx.beginPath(); ctx.moveTo(g.sx, g.sy); ctx.lineTo(p.sx, p.sy); ctx.stroke();
+      ctx.fillStyle = 'rgba(0,0,0,0.35)';
+      ctx.beginPath(); ctx.ellipse(g.sx, g.sy, 8 * g.s, 4 * g.s, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
+    }
+
+    // Selection halo
+    const isSel = state.selected === a.agent_id;
+    const isPart = state.missionParticipants.includes(a.agent_id);
+    if (isSel || isPart) {
+      ctx.beginPath();
+      ctx.arc(p.sx, p.sy, (isSel ? 19 : 15) * p.s, 0, Math.PI * 2);
+      ctx.strokeStyle = isSel ? '#3b82f6' : 'rgba(59,130,246,0.45)';
+      ctx.lineWidth = isSel ? 2.4 : 1.4;
+      ctx.stroke();
+    }
+
+    // Heading triangle
+    const yaw = pose.yaw_rad || 0;
+    const tip = project(pose.x_e_m + Math.cos(yaw) * 1.4, pose.y_n_m + Math.sin(yaw) * 1.4, alt, w, h);
+    const ang = Math.atan2(tip.sy - p.sy, tip.sx - p.sx);
+    ctx.save();
+    ctx.translate(p.sx, p.sy);
+    ctx.rotate(ang);
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(11 * p.s, 0);
+    ctx.lineTo(-7 * p.s, -6.5 * p.s);
+    ctx.lineTo(-4 * p.s, 0);
+    ctx.lineTo(-7 * p.s, 6.5 * p.s);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 1.2; ctx.stroke();
+    ctx.restore();
+
+    // Label tag
+    const tag = `${a.source_type.toUpperCase()} · ${a.agent_id} · ${fmt(alt)}m`;
+    ctx.font = '600 10.5px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif';
+    const tw = ctx.measureText(tag).width + 12;
+    const lx = p.sx - tw / 2, ly = p.sy - 29 * p.s;
+    ctx.fillStyle = state.theme === 'dark' ? 'rgba(15,19,27,0.82)' : 'rgba(255,255,255,0.9)';
+    ctx.strokeStyle = isSel ? '#3b82f6' : 'rgba(148,163,184,0.32)';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); drawRoundRect(ctx, lx, ly, tw, 18, 6); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = textCol; ctx.fillText(tag, lx + 6, ly + 12.5);
+
+    hitPoints.push({ id: a.agent_id, sx: p.sx, sy: p.sy, r: 26 * p.s });
+  });
+
+  // Update scale bar & compass arrow
+  const meters = Math.max(1, Math.round(72 / cam.zoom));
+  $('#scaleBar').textContent = meters + ' m';
+  const cArrow = $('#compassArrow');
+  if (cArrow) cArrow.style.transform = `rotate(${(-cam.yaw * 180 / Math.PI).toFixed(1)}deg)`;
+  $('#mapHint').textContent = state.mode === '3d'
+    ? '3D ENU · 左键平移 / 右键旋转 / 滚轮缩放 / 点击选机 / Shift+点机编队'
+    : '2D ENU · 左键平移 / 滚轮缩放 / 点击选机 / Shift+点机编队';
+
+  if (state.drawer === 'network') drawTopology();
+  requestAnimationFrame(drawMap);
+  } catch (err) {
+    if (!drawMap._errLogged) { console.error('[SwarmOS] drawMap error:', err); drawMap._errLogged = true; }
+  }
+}
+
+// Map pointer interactions
+let drag = null;
+mapCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
+mapCanvas.addEventListener('pointerdown', (e) => {
+  const r = mapCanvas.getBoundingClientRect();
+  const sx = e.clientX - r.left, sy = e.clientY - r.top;
+  if (state.drawing && e.button === 0) {
+    const pt = screenToEnuGround(sx, sy, r.width, r.height);
+    state.drawing.points.push({ x: +pt.x.toFixed(1), y: +pt.y.toFixed(1) });
+    $('#drawText').textContent = `标绘多边形：已添加 ${state.drawing.points.length} 个顶点（双击完成）`;
+    return;
+  }
+  drag = { btn: e.button, sx: e.clientX, sy: e.clientY, cx: cam.cx, cy: cam.cy, yaw: cam.yaw, pitch: cam.pitch, moved: false };
+  try { mapCanvas.setPointerCapture(e.pointerId); } catch {}
+});
+mapCanvas.addEventListener('pointermove', (e) => {
+  const r = mapCanvas.getBoundingClientRect();
+  const sx = e.clientX - r.left, sy = e.clientY - r.top;
+  if (state.drawing) state.drawing.cursor = screenToEnuGround(sx, sy, r.width, r.height);
+  if (!drag) return;
+  const dx = e.clientX - drag.sx, dy = e.clientY - drag.sy;
+  if (Math.hypot(dx, dy) > 6) drag.moved = true;
+  if (drag.btn === 2 && state.mode === '3d') {
+    cam.yaw = drag.yaw + dx * 0.008;
+    cam.pitch = Math.max(0.28, Math.min(1.48, drag.pitch + dy * 0.007));
+  } else {
+    state.follow = null;
+    if (state.mode === '2d') {
+      const scale = 1 / cam.zoom;
+      cam.cx = drag.cx - dx * scale; cam.cy = drag.cy + dy * scale;
+    } else {
+      const dRight = -dx / cam.zoom;
+      const dFwd = dy / (cam.zoom * Math.max(0.32, Math.sin(cam.pitch)));
+      const cy = Math.cos(cam.yaw), syv = Math.sin(cam.yaw);
+      cam.cx = drag.cx + dRight * cy - dFwd * syv;
+      cam.cy = drag.cy + dRight * syv + dFwd * cy;
+    }
+  }
+});
+mapCanvas.addEventListener('pointerup', (e) => {
+  if (!drag) return;
+  if (!drag.moved && drag.btn === 0 && !state.drawing) {
+    const r = mapCanvas.getBoundingClientRect();
+    const sx = e.clientX - r.left, sy = e.clientY - r.top;
+    const hit = hitPoints.find((h) => Math.hypot(h.sx - sx, h.sy - sy) <= h.r);
+    if (hit) {
+      if (e.shiftKey) {
+        const a = state.agents[hit.id];
+        if (!eligible(a)) toast(`${hit.id} 当前状态不可参与编队`);
+        else {
+          const i = state.missionParticipants.indexOf(hit.id);
+          if (i >= 0) state.missionParticipants.splice(i, 1);
+          else state.missionParticipants.push(hit.id);
+          renderAll();
+        }
+      } else {
+        state.selected = hit.id;
+        renderAll();
+      }
+    }
+  }
+  drag = null;
+});
+mapCanvas.addEventListener('dblclick', () => { if (state.drawing && state.drawing.points.length >= 3) finishDrawing(); });
+mapCanvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  cam.zoom = Math.max(6, Math.min(48, cam.zoom * (e.deltaY < 0 ? 1.1 : 0.91)));
+}, { passive: false });
+
+function beginDrawing(returnTo = 'mission') {
+  state.drawing = { points: [], cursor: null, returnTo };
+  state.drawer = null;
+  $('#mapHost').classList.add('drawing');
+  $('#drawBar').classList.remove('hidden');
+  $('#drawText').textContent = '标绘多边形：点击地图添加顶点（至少 3 个）';
+  renderAll();
+}
+function finishDrawing() {
+  if (!state.drawing || state.drawing.points.length < 3) { toast('至少需要 3 个顶点'); return; }
+  const poly = state.drawing.points.map((p) => ({ x_e_m: p.x, y_n_m: p.y }));
+  state.missionPoly = poly;
+  const ret = state.drawing.returnTo;
+  state.drawing = null;
+  $('#mapHost').classList.remove('drawing');
+  $('#drawBar').classList.add('hidden');
+  state.drawer = ret === 'mission' ? 'mission' : null;
+  state.missionBoard = false;
+  toast(`已保存 ${poly.length} 顶点区域并更新预检`);
+  renderAll();
+}
+function cancelDrawing() {
+  state.drawing = null;
+  $('#mapHost').classList.remove('drawing');
+  $('#drawBar').classList.add('hidden');
+}
+
+// ---------- Draggable Topology Canvas (mirrors TopologyCanvas.tsx) ----------
+const topoCanvas = $('#topoCanvas');
+const tctx = topoCanvas.getContext('2d');
+const TOPO_ADAPTER_LABELS = { sim: 'SIM', px4_bridge: 'PX4', mavlink: 'PX4', tello: 'Tello', ros2: 'ROS2' };
+let topoNodes = [];
+let topoDrag = null;
+let topoLastView = { w: 0, h: 0, center: { x: 0, y: 0 }, zoom: 1 };
+
+function topoDefaultLayout(agents) {
+  const pos = { ground: { x: 0, y: 0 } };
+  const n = agents.length;
+  agents.forEach((a, i) => {
+    const angle = n === 1 ? Math.PI / 2 : n <= 4 ? 0.45 + (i * (Math.PI - 0.9)) / (n - 1) : (2 * Math.PI * i) / n;
+    const radius = Math.max(165, n * 25);
+    pos[a.agent_id] = { x: 1.6 * radius * Math.cos(angle), y: radius * Math.sin(angle) };
+  });
+  return pos;
+}
+function topoPositions() {
+  return { ...topoDefaultLayout(Object.values(state.agents)), ...state.topoManual };
+}
+function getTopoView(w, h) {
+  const list = Object.values(state.agents);
+  const pos = topoPositions();
+  const pts = ['ground', ...list.map((a) => a.agent_id)].map((id) => pos[id] || { x: 0, y: 0 });
+  const xs = pts.map((p) => p.x), ys = pts.map((p) => p.y);
+  const left = Math.min(...xs) - 60, right = Math.max(...xs) + 60;
+  const top = Math.min(...ys) - 54, bottom = Math.max(...ys) + 90;
+  const fit = Math.max(0.15, Math.min(1.25, (w - 32) / Math.max(1, right - left), (h - 32) / Math.max(1, bottom - top)));
+  const zoom = state.topoCam?.zoom ?? fit;
+  const center = state.topoCam?.center ?? { x: (left + right) / 2, y: (top + bottom) / 2 };
+  const screen = (p) => ({ x: w / 2 + (p.x - center.x) * zoom, y: h / 2 + (p.y - center.y) * zoom });
+  return { pos, center, zoom, screen };
+}
+function topoDetailsHtml(item) {
+  if (!item) return '';
+  if (item.kind === 'Ground') {
+    const list = Object.values(state.agents);
+    return `<b>Ground · 在线 (演示)</b><small class="mono" style="display:block">${esc(state.groundUrl)}</small>` +
+      `<div style="margin-top:4px">${list.filter((a) => a.agent_online).length} / ${list.length} 在线 · ${Object.keys(state.activeServices).length} 个常驻服务</div>`;
+  }
+  const a = state.agents[item.id];
+  if (!a) return '';
+  return `<b>${esc(item.kind)} · ${esc(item.kind === 'Device' ? (a.device_id || '未上报') : item.id)}</b>` +
+    `<small class="mono" style="display:block">${esc(a.agent_id)} · ${esc(a.adapter_type || '—')} / ${esc(a.source_type || '—')}</small>` +
+    `<div style="margin-top:4px">${phrase(a)} · ${a.control_state} · epoch ${a.context_epoch}</div>` +
+    `<div class="mono">RTT ${fmt(a.rtt_ms)} ms · ${a.telemetry_freshness}</div>` +
+    `<div class="${a.agent_online && !a.device_connected ? 'bad' : ''}">硬件 ${esc(a.device_id || '—')} · ${!a.agent_online ? '未知' : a.device_connected ? '已连接' : '断连'}</div>`;
+}
+function renderTopoHover() {
+  const el = $('#topoHoverCard');
+  if (!el) return;
+  const hv = state.topoHover;
+  el.classList.toggle('hidden', !hv);
+  if (!hv) return;
+  el.innerHTML = topoDetailsHtml(hv);
+  const w = topoLastView.w || 600, h = topoLastView.h || 400;
+  el.style.left = Math.max(6, Math.min(w - 252, hv.x + 16)) + 'px';
+  el.style.top = Math.max(6, Math.min(h - 140, hv.y + 16)) + 'px';
+}
+function drawTopology() {
+  const { w, h, dpr } = resizeCanvas(topoCanvas);
+  if (!w || !h) return;
+  tctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const cs = getComputedStyle($('#app'));
+  const col = (k) => cs.getPropertyValue('--' + k).trim();
+  const bg = col('bg'), card = col('card'), text = col('text'), accent = col('accent'),
+    red = col('red'), green = col('green'), amber = col('amber'), muted = col('muted'), dotCol = col('line');
+
+  tctx.fillStyle = bg;
+  tctx.fillRect(0, 0, w, h);
+  tctx.fillStyle = dotCol;
+  for (let x = 12; x < w; x += 24) for (let y = 12; y < h; y += 24) tctx.fillRect(x, y, 1.5, 1.5);
+
+  const { pos, center, zoom, screen } = getTopoView(w, h);
+  topoLastView = { w, h, center, zoom };
+  const scale = Math.min(1.25, Math.max(0.5, zoom));
+  const list = Object.values(state.agents);
+  const hub = screen(pos.ground);
+
+  const line = (a, b, ink, dash = false) => {
+    tctx.strokeStyle = ink;
+    tctx.lineWidth = 1.7;
+    tctx.setLineDash(dash ? [5, 5] : []);
+    tctx.beginPath(); tctx.moveTo(a.x, a.y); tctx.lineTo(b.x, b.y); tctx.stroke();
+    tctx.setLineDash([]);
+  };
+  const disk = (p, r, fill, stroke, lw = 2) => {
+    tctx.beginPath(); tctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+    tctx.fillStyle = fill; tctx.fill();
+    tctx.strokeStyle = stroke; tctx.lineWidth = lw; tctx.stroke();
+  };
+
+  // Peer / P2P dashed links
+  const p2pAgents = state.topoP2p
+    ? list.filter((a) => a.agent_online && !a.conflict)
+    : (isRunning(state.currentMainRun) ? Object.keys(state.currentMainRun.participants) : state.missionParticipants)
+        .map((id) => state.agents[id]).filter((a) => a && a.agent_online);
+  if (p2pAgents.length >= 2) {
+    for (let i = 0; i < p2pAgents.length; i++) {
+      for (let j = state.topoP2p ? i + 1 : 1; j < p2pAgents.length; j++) {
+        if (i === j) continue;
+        if (!state.topoP2p && i > 0) continue;
+        line(screen(pos[p2pAgents[i].agent_id]), screen(pos[p2pAgents[j].agent_id]), accent, true);
+      }
+    }
+  }
+
+  let port = '8765';
+  try { const u = new URL(state.groundUrl); port = u.port || (u.protocol === 'https:' ? '443' : '80'); } catch {}
+
+  const nodes = [{ ...hub, id: 'ground', kind: 'Ground', r: 38 * scale, color: accent, label: 'Ground' }];
+  tctx.textAlign = 'center';
+  tctx.textBaseline = 'middle';
+
+  for (const a of list) {
+    const id = a.agent_id;
+    const p = screen(pos[id]);
+    const dev = { x: p.x, y: p.y + 54 * scale };
+    const lost = !a.agent_online || a.conflict;
+    const linkCol = lost ? red : (a.control_state === 'HOLDING' || a.reconciling || a.telemetry_freshness !== 'FRESH' || a.telemetry?.rc_override || (a.rtt_ms ?? 0) > 30) ? amber : green;
+    const hwCol = !a.agent_online ? muted : a.device_connected ? green : red;
+    line(hub, p, linkCol, lost);
+    line(p, dev, hwCol, !a.device_connected || !a.agent_online);
+
+    const rttLabel = a.conflict ? '冲突' : lost ? '离线' : `${fmt(a.rtt_ms)} ms`;
+    const mx = (hub.x + p.x) / 2, my = (hub.y + p.y) / 2;
+    tctx.font = '600 11px ui-monospace,monospace';
+    tctx.lineJoin = 'round'; tctx.lineWidth = 5; tctx.strokeStyle = bg;
+    tctx.strokeText(rttLabel, mx, my);
+    tctx.fillStyle = lost ? red : muted;
+    tctx.fillText(rttLabel, mx, my);
+
+    nodes.push(
+      { ...p, id, kind: 'Agent', r: 28 * scale, color: linkCol, label: id.replace(/^agt-/, '').slice(0, 8), src: a.source_type.toUpperCase() },
+      { ...dev, id, kind: 'Device', r: 9.5 * scale, color: hwCol, label: TOPO_ADAPTER_LABELS[a.adapter_type] || (a.adapter_type || '').toUpperCase() },
+    );
+  }
+
+  for (const n of nodes) {
+    const hl = [state.topoSelected, state.topoHover].some((v) => v && v.id === n.id && v.kind === n.kind);
+    if (hl || n.kind === 'Ground') {
+      tctx.save();
+      tctx.shadowColor = accent;
+      tctx.shadowBlur = hl ? 14 : 22;
+      tctx.globalAlpha = hl ? 0.85 : 0.30;
+      disk(n, n.r + (hl ? 5 : 2), card, accent);
+      tctx.restore();
+    }
+    disk(n, n.r, n.kind === 'Device' ? n.color : card, n.color, hl ? 2.8 : 2.1);
+    if (n.kind === 'Device') {
+      tctx.fillStyle = muted;
+      tctx.font = '600 10px -apple-system,sans-serif';
+      tctx.fillText(n.label, n.x, n.y + n.r + 12, 54);
+      continue;
+    }
+    if (n.kind === 'Agent') {
+      disk({ x: n.x + n.r * 0.72, y: n.y - n.r * 0.72 }, 5, n.color, card, 1.5);
+      tctx.font = `600 ${Math.max(10, 11.5 * scale)}px -apple-system,sans-serif`;
+      tctx.fillStyle = text;
+      tctx.fillText(n.label, n.x, n.y - 4 * scale, n.r * 1.75);
+      tctx.font = '700 9px ui-monospace,monospace';
+      tctx.fillStyle = n.src === 'REAL' ? amber : col('cyan');
+      tctx.fillText(n.src, n.x, n.y + 9 * scale, n.r * 1.6);
+    } else {
+      tctx.font = `700 ${Math.max(11, 12.5 * scale)}px -apple-system,sans-serif`;
+      tctx.fillStyle = text;
+      tctx.fillText('Ground', n.x, n.y - 6 * scale, n.r * 1.65);
+      tctx.fillStyle = muted;
+      tctx.font = '11px ui-monospace,monospace';
+      tctx.fillText(':' + port, n.x, n.y + 10 * scale, n.r * 1.55);
+    }
+  }
+  tctx.textAlign = 'left';
+  tctx.textBaseline = 'alphabetic';
+  topoNodes = nodes;
+}
+function topoHit(clientX, clientY) {
+  const r = topoCanvas.getBoundingClientRect();
+  const x = clientX - r.left, y = clientY - r.top;
+  const hit = topoNodes.slice().reverse().find((n) => Math.hypot(n.x - x, n.y - y) <= n.r + 4);
+  return { x, y, hit };
+}
+function topoZoomBy(factor, ox, oy) {
+  const w = topoLastView.w, h = topoLastView.h;
+  if (!w || !h) return;
+  const x = ox ?? w / 2, y = oy ?? h / 2;
+  const curZoom = topoLastView.zoom, curCenter = topoLastView.center;
+  const next = Math.min(3, Math.max(0.15, curZoom * factor));
+  const delta = 1 / curZoom - 1 / next;
+  state.topoCam = { zoom: next, center: { x: curCenter.x + (x - w / 2) * delta, y: curCenter.y + (y - h / 2) * delta } };
+  state.topoHover = null;
+  renderTopoHover();
+  drawTopology();
+}
+topoCanvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const r = topoCanvas.getBoundingClientRect();
+  topoZoomBy(e.deltaY < 0 ? 1.12 : 1 / 1.12, e.clientX - r.left, e.clientY - r.top);
+}, { passive: false });
+topoCanvas.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) return;
+  const { x, y, hit } = topoHit(e.clientX, e.clientY);
+  const pos = topoPositions();
+  topoDrag = {
+    start: { x, y }, hit,
+    origin: hit ? { ...pos[hit.id] } : { ...topoLastView.center },
+    zoom: topoLastView.zoom,
+    center: { ...topoLastView.center },
+    moved: false,
+    latest: null,
+  };
+  state.topoHover = null;
+  renderTopoHover();
+  try { topoCanvas.setPointerCapture(e.pointerId); } catch {}
+});
+topoCanvas.addEventListener('pointermove', (e) => {
+  const { x, y, hit } = topoHit(e.clientX, e.clientY);
+  if (!topoDrag) {
+    state.topoHover = hit ? { id: hit.id, kind: hit.kind, x, y } : null;
+    renderTopoHover();
+    drawTopology();
+    return;
+  }
+  const dx = x - topoDrag.start.x, dy = y - topoDrag.start.y;
+  if (!topoDrag.moved && Math.hypot(dx, dy) < 3) return;
+  topoDrag.moved = true;
+  if (topoDrag.hit) {
+    state.topoCam = { center: topoDrag.center, zoom: topoDrag.zoom };
+    const nextPos = { x: topoDrag.origin.x + dx / topoDrag.zoom, y: topoDrag.origin.y + dy / topoDrag.zoom };
+    state.topoManual[topoDrag.hit.id] = nextPos;
+    topoDrag.latest = true;
+  } else {
+    state.topoCam = { zoom: topoDrag.zoom, center: { x: topoDrag.origin.x - dx / topoDrag.zoom, y: topoDrag.origin.y - dy / topoDrag.zoom } };
+  }
+  drawTopology();
+});
+topoCanvas.addEventListener('pointerup', () => {
+  const d = topoDrag;
+  if (!d) return;
+  if (!d.moved) {
+    state.topoSelected = d.hit ? { id: d.hit.id, kind: d.hit.kind } : null;
+    renderTopoCard();
+    drawTopology();
+  } else if (d.latest) {
+    safeSet('swarmos_v5_topo_manual', JSON.stringify(state.topoManual));
+  }
+  topoDrag = null;
+});
+topoCanvas.addEventListener('pointercancel', () => { topoDrag = null; });
+topoCanvas.addEventListener('pointerleave', () => { state.topoHover = null; renderTopoHover(); });
+window.__swarmTopoProbe = () => ({
+  nodes: topoNodes.map((n) => ({ id: n.id, kind: n.kind, x: n.x, y: n.y, r: n.r })),
+  manual: clone(state.topoManual),
+  cam: state.topoCam ? clone(state.topoCam) : null,
+});
+
+// ---------- Render Functions ----------
+function renderHeader() {
+  const agents = Object.values(state.agents);
+  const online = agents.filter((a) => a.agent_online);
+  const realCnt = agents.filter((a) => a.source_type === 'real').length;
+  const simCnt = agents.filter((a) => a.source_type === 'sim').length;
+  const held = online.filter((a) => a.control_state === 'HOLDING');
+  const conn = $('#connBtn');
+  conn.className = 'pill good';
+  conn.innerHTML = `<span class="dot pulse"></span> 实时在线 (演示) ⌄`;
+  $('#fleetSummary').textContent = `${online.length}/${agents.length} 在线 · ${realCnt} REAL · ${simCnt} SIM`;
+  const r = state.currentMainRun;
+  const tp = $('#taskPill');
+  tp.innerHTML = r
+    ? `<span class="dot" style="color:${r.status==='RUNNING'?'var(--green)':r.status==='FAILED'?'var(--red)':'var(--accent)'}"></span> ${esc(r.package_id)} · ${esc(r.status)} ›`
+    : `<span class="dot" style="color:var(--muted)"></span> 主任务 · 空闲 ›`;
+  $('#themeBtn').textContent = state.theme === 'dark' ? '☼' : '☾';
+  const rb = $('#resumeAllBtn');
+  rb.classList.toggle('hidden', held.length === 0);
+  rb.textContent = `↻ 恢复悬停 (${held.length})`;
+  const dis = online.length === 0;
+  $('#holdAllBtn').disabled = dis;
+  $('#landAllBtn').disabled = dis;
+
+  const alarm = $('#alarmBanner');
+  alarm.classList.toggle('hidden', !state.warnings.length);
+  $('#app').classList.toggle('has-alarm', !!state.warnings.length);
+  if (state.warnings.length) {
+    $('#alarmText').textContent = `TIMEOUT_UNKNOWN · ${state.warnings.join('、')} 急停回执超时结果未知，严禁自动换 ID 重试，请立即核对遥测！`;
+  }
+}
+
+function renderRail() {
+  $$('nav.rail button[data-panel]').forEach((btn) => {
+    btn.setAttribute('aria-pressed', String(state.drawer === btn.dataset.panel));
+  });
+  const critCount = state.events.filter((e) => e.severity === 'CRITICAL').length;
+  const b = $('#evtBadge');
+  b.classList.toggle('hidden', critCount === 0);
+  b.textContent = critCount > 9 ? '9+' : String(critCount);
+}
+
+function renderFleetDock() {
+  const list = $('#fleetList');
+  list.innerHTML = Object.values(state.agents).map((a) => {
+    const ok = eligible(a);
+    const dotCol = !a.agent_online ? 'var(--muted)' : !ok ? 'var(--red)' : a.control_state === 'HOLDING' ? 'var(--amber)' : 'var(--green)';
+    const typeCls = a.source_type === 'real' ? 'amber' : 'cyan';
+    return `<div class="agent-chip">
+      <button type="button" aria-pressed="${state.selected === a.agent_id}" data-sel="${a.agent_id}">
+        <span class="dot" style="color:${dotCol}"></span>
+        <span class="${typeCls}" style="font-size:10px;font-weight:700">${a.source_type.toUpperCase()}</span>
+        ${esc(a.agent_id)} <span class="muted" id="dockAlt-${a.agent_id}">${fmt(a.telemetry?.rel_alt_m)}m</span> <span id="dockPhr-${a.agent_id}">${phrase(a)}</span>
+      </button>
+      ${a.control_state === 'HOLDING' && ok ? `<button type="button" data-res="${a.agent_id}" title="恢复悬停">↻</button>` : ''}
+    </div>`;
+  }).join('');
+  list.querySelectorAll('[data-sel]').forEach((btn) => btn.onclick = () => { state.selected = btn.dataset.sel; renderAll(); });
+  list.querySelectorAll('[data-res]').forEach((btn) => btn.onclick = () => resumeAgent(btn.dataset.res));
+}
+
+function renderInspector() {
+  const el = $('#inspector');
+  const a = state.selected ? state.agents[state.selected] : null;
+  const show = !!a && state.drawer !== 'network' && state.drawer !== 'deploy' && !state.focus;
+  el.classList.toggle('hidden', !show);
+  $('#app').classList.toggle('has-inspector', show);
+  if (!show) return;
+
+  const t = a.telemetry, p = t?.enu_pose, h = t?.flight_health || {};
+  const srcBadge = a.source_type === 'real' ? '<span class="badge real">REAL</span>' : '<span class="badge sim">SIM</span>';
+  $('#inspTitle').innerHTML = `${esc(a.agent_id)} ${srcBadge} <span class="badge type">${esc(a.device_type.toUpperCase())}</span>`;
+
+  const tri = (val) => val === true ? ['ok', '✓ 是'] : val === false ? ['err', '✗ 否'] : ['unk', '? 未知'];
+  const healthItems = [
+    ['flight_phase', h.flight_phase ? ['ok', h.flight_phase] : ['unk', '? 未知']],
+    ['armed', tri(t?.armed)],
+    ['in_air', tri(t?.in_air)],
+    ['landed', tri(h.landed)],
+    ['offboard', tri(h.offboard)],
+    ['armable', tri(h.armable)],
+    ['local_pos_ok', tri(h.local_position_ok)],
+    ['global_pos_ok', tri(h.global_position_ok)],
+    ['home_pos_ok', tri(h.home_position_ok)],
+    ['failsafe', h.failsafe === true ? ['err', '! 触发'] : h.failsafe === false ? ['ok', '✓ 正常'] : ['unk', '? 未知']],
+  ];
+
+  const prims = a.installed_packages.filter((x) => x.kind === 'primitive');
+  const runBlocked = !a.agent_online || a.conflict;
+
+  $('#inspBody').innerHTML = `
+    <div class="row spread" style="margin-bottom:8px">
+      <div class="row">
+        <span class="badge ${eligible(a) ? (a.control_state==='HOLDING'?'warn':'ok') : 'err'}">${phrase(a)}</span>
+        <span class="badge type mono">${esc(t?.flight_mode || '—')}</span>
+        <span class="badge type mono">${a.control_state}</span>
+      </div>
+      <button class="sm" aria-pressed="${state.follow === a.agent_id}" id="inspFollowBtn">◎ 跟随</button>
+    </div>
+
+    <div class="metrics-3">
+      <div class="metric-box"><small>相对高度 m</small><strong id="inspAlt">${fmt(t?.rel_alt_m)}</strong></div>
+      <div class="metric-box"><small>电量 %</small><strong>${fmt(t?.battery_percent)}</strong></div>
+      <div class="metric-box"><small>RTT ms</small><strong id="inspRtt">${fmt(a.rtt_ms)}</strong></div>
+    </div>
+
+    <div class="kv-grid mono" style="margin-bottom:10px">
+      <div><span class="muted">ENU X/Y</span><span id="inspXY">${fmt(p?.x_e_m)}, ${fmt(p?.y_n_m)}</span></div>
+      <div><span class="muted">z_up_m</span><span>${t?.z_up_m == null ? '未标定' : fmt(t.z_up_m)}</span></div>
+      <div><span class="muted">Yaw rad</span><span>${fmt(p?.yaw_rad, 2)}</span></div>
+      <div><span class="muted">sample_seq</span><span id="inspSeq">${t?.sample_seq ?? '—'}</span></div>
+      <div><span class="muted">Epoch</span><span>${a.context_epoch}</span></div>
+      <div><span class="muted">新鲜度</span><span class="${a.telemetry_freshness==='FRESH'?'good':'bad'}">${a.telemetry_freshness}</span></div>
+    </div>
+
+    <div class="sec">
+      <h3>飞控健康矩阵 <span class="muted" style="font-weight:400">null=未知</span></h3>
+      <div class="health-grid">
+        ${healthItems.map(([k, [cls, txt]]) => `<div class="h-item ${cls}"><span>${k}</span><strong>${txt}</strong></div>`).join('')}
+      </div>
+      ${a.source_type === 'real' && h.failsafe == null ? `<div class="card warn" style="margin-top:8px;margin-bottom:0;font-size:11.5px"><strong>真机提示：</strong>当前驱动 <code>failsafe_known=false</code>，保护状态未知，实飞须飞手全程手持物理遥控监护。</div>` : ''}
+      ${a.conflict ? `<button class="primary sm wide" style="margin-top:8px" id="inspClearConflict">解除身份冲突 (clear-conflict)</button>` : ''}
+    </div>
+
+    <div class="sec">
+      <h3>安全控制 <span class="seg" id="inspScope"><button type="button" data-sc="DEVICE" aria-pressed="true">DEVICE</button><button type="button" data-sc="TASK" aria-pressed="false">TASK</button></span></h3>
+      <div class="row" style="gap:6px">
+        <button class="hold" style="flex:1" id="inspHold" ${runBlocked?'disabled':''}>HOLD</button>
+        <button class="danger" style="flex:1" id="inspLand" ${runBlocked?'disabled':''}>LAND</button>
+        <button class="good-btn" style="flex:1" id="inspResume" ${(a.control_state!=='HOLDING'||!eligible(a))?'disabled':''}>Resume</button>
+      </div>
+      ${a.control_state === 'DETACHED' ? `<p class="bad" style="font-size:11.5px;margin:7px 0 0">已撤权 / 接管 (DETACHED)，禁止直接 Resume，排障后重新编排任务。</p>` : ''}
+    </div>
+
+    <div class="sec">
+      <h3>控制原语开关 <span class="muted" style="font-weight:400">${prims.length} 项</span></h3>
+      ${prims.length ? prims.map((pr) => `
+        <div class="switch-row">
+          <div>
+            <div style="font-weight:600">${esc(pr.package_id)}</div>
+            <small class="mono">${esc(pr.provided_capabilities.join(', '))} · v${pr.version}</small>
+          </div>
+          <button type="button" class="toggle" role="switch" aria-checked="${pr.active_as_primitive}" data-prim="${pr.package_id}"></button>
+        </div>
+      `).join('') : '<div class="muted" style="font-size:12px">无已预装原语插件</div>'}
+    </div>
+  `;
+
+  let scope = 'DEVICE';
+  $('#inspFollowBtn').onclick = () => { state.follow = state.follow === a.agent_id ? null : a.agent_id; renderInspector(); };
+  $('#inspScope').querySelectorAll('button').forEach((b) => b.onclick = () => {
+    scope = b.dataset.sc;
+    $('#inspScope').querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+  });
+  $('#inspHold').onclick = () => triggerEmergency([a.agent_id], 'hold', scope);
+  bindArmedLand($('#inspLand'), () => triggerEmergency([a.agent_id], 'land', scope), 'LAND');
+  $('#inspResume').onclick = () => resumeAgent(a.agent_id);
+  const cc = $('#inspClearConflict');
+  if (cc) cc.onclick = () => { a.conflict = false; pushEvent('CONFLICT_CLEARED', 'INFO', a.agent_id, '已解除身份冲突'); renderAll(); };
+  $('#inspBody').querySelectorAll('[data-prim]').forEach((sw) => {
+    sw.onclick = () => togglePrimitive(a.agent_id, sw.dataset.prim, sw.getAttribute('aria-checked') !== 'true');
+  });
+}
+
+function renderLeftDrawer() {
+  const el = $('#leftDrawer');
+  const netEl = $('#networkView');
+  const depEl = $('#deployView');
+  const showNet = state.drawer === 'network' && !state.focus;
+  const showDep = state.drawer === 'deploy' && !state.focus;
+  netEl.classList.toggle('hidden', !showNet);
+  depEl.classList.toggle('hidden', !showDep);
+  $('#app').classList.toggle('full-workspace', showNet || showDep);
+  const showDrawer = !!state.drawer && state.drawer !== 'network' && state.drawer !== 'deploy' && !state.focus;
+  el.classList.toggle('hidden', !showDrawer);
+  $('#app').classList.toggle('has-drawer', showDrawer);
+  if (showNet) { renderNetwork(); return; }
+  if (showDep) { renderDeployView(); return; }
+  if (!showDrawer) return;
+
+  $('#drawerHeadExtra').innerHTML = '';
+  if (state.drawer === 'mission') renderMissionDrawer();
+  else if (state.drawer === 'services') renderServicesDrawer();
+  else if (state.drawer === 'events') renderEventsDrawer();
+  else if (state.drawer === 'ai-history') renderAiHistoryDrawer();
+}
+
+function renderMissionDrawer() {
+  const run = state.currentMainRun;
+  $('#drawerTitle').textContent = state.missionBoard && run ? '任务执行看板' : '任务中心';
+  const body = $('#drawerBody');
+  if (state.missionBoard && run) {
+    const stage = { STARTING: 1, RUNNING: 3, STOPPING: 3, SUCCEEDED: 4, DEGRADED: 4, FAILED: 4, STOPPED: 4 }[run.status] ?? 1;
+    body.innerHTML = `
+      <div class="row spread" style="margin-bottom:6px">
+        <strong style="font-size:13px">${esc(run.package_id)}</strong>
+        <button class="sm" id="mbComposeBtn">编排新任务</button>
+      </div>
+      <small class="mono">${esc(run.run_id)} · ${esc(run.decision_mode || '')}</small>
+      <div class="pipeline">
+        ${['预检','启动','放行','执行'].map((n, i) => `<div class="pipe-step ${run.status==='FAILED'&&i===stage?'fail':i<stage?'done':i===stage?'curr':''}">${n}</div>`).join('')}
+      </div>
+      <div class="card ${run.status==='SUCCEEDED'?'ok':run.status==='FAILED'?'err':''}">
+        <div class="row spread"><span>Run.status</span><strong>${run.status}</strong></div>
+        <div class="row spread" style="margin-top:4px"><span class="muted">business_success</span><strong>${run.result ? String(run.result.business_success) : '运行中 / 未报告'}</strong></div>
+        ${run.result?.summary ? `<small style="margin-top:5px;display:block">${esc(run.result.summary)}</small>` : ''}
+      </div>
+      <div class="sec">
+        <h3>执行实例 (${Object.keys(run.instances).length})</h3>
+        ${Object.entries(run.instances).map(([h, inst]) => `
+          <div class="card">
+            <div class="row spread"><b>${esc(h)}</b><span class="badge ${inst.status==='SUCCEEDED'||inst.status==='RUNNING'?'ok':'warn'}">${inst.status}</span></div>
+            <div class="progress-track"><div class="progress-fill" style="width:${inst.progress || (inst.status==='SUCCEEDED'?100:inst.status==='RUNNING'?30:10)}%"></div></div>
+            <small id="instMsg-${h}">${esc(inst.message || '')}</small>
+          </div>
+        `).join('')}
+      </div>
+      <div class="sec">
+        <h3>业务指标 & 节点结果</h3>
+        ${run.result?.metrics ? `<div class="card mono" style="font-size:11px">${Object.entries(run.result.metrics).map(([k,v])=>`<div class="row spread"><span class="muted">${esc(k)}</span><span>${esc(v)}</span></div>`).join('')}</div>` : '<small class="muted">任务结束后汇总扁平 metrics 与 overlays</small>'}
+        ${Object.entries(run.node_results).map(([id, nr]) => `<div class="card"><div class="row spread"><b>${esc(id)}</b><span class="${nr.business_success?'good':'bad'}">${String(nr.business_success)}</span></div><small>${esc(nr.summary)} · ${esc(JSON.stringify(nr.metrics))}</small></div>`).join('')}
+      </div>
+      ${isRunning(run) ? `<button class="danger wide" id="mbStopBtn">停止任务 (POST /stop)</button>` : ''}
+    `;
+    $('#mbComposeBtn').onclick = () => { state.missionBoard = false; renderMissionDrawer(); };
+    const sb = $('#mbStopBtn'); if (sb) sb.onclick = stopMission;
+    return;
+  }
+
+  const pkg = CATALOG[state.missionPkg];
+  const chk = runPreflight(state.missionPkg, state.missionParticipants, state.missionPoly, state.missionParams);
+  const mainTasks = Object.values(CATALOG).filter((p) => p.kind === 'main_task');
+  body.innerHTML = `
+    ${run ? `<button class="sm wide" style="margin-bottom:10px" id="mdBackBoard">‹ 返回执行看板 (${run.status})</button>` : ''}
+    <div class="sec">
+      <h3>算法包 (package_catalog)</h3>
+      <select id="mdPkg">${mainTasks.map((p) => `<option value="${p.package_id}" ${p.package_id===state.missionPkg?'selected':''}>${p.name}</option>`).join('')}</select>
+      <div class="row wrap" style="margin-top:6px">
+        <span class="badge type">${pkg.decision_mode}</span>
+        <span class="badge type">spatial: ${pkg.spatial_type}</span>
+        <span class="badge type mono">v${pkg.version}</span>
+      </div>
+    </div>
+    ${Object.keys(pkg.default_params).length ? `
+    <div class="sec">
+      <h3>任务参数（动态生成）</h3>
+      <div class="params-2">
+        ${Object.entries(pkg.default_params).map(([k, def]) => `
+          <label>${k}<input type="number" step="0.5" data-param="${k}" value="${state.missionParams[k] ?? def}"></label>
+        `).join('')}
+      </div>
+    </div>` : ''}
+    <div class="sec">
+      <h3>参与设备 (${state.missionParticipants.length})</h3>
+      ${Object.values(state.agents).map((a) => {
+        const ok = eligible(a);
+        const chkBox = state.missionParticipants.includes(a.agent_id);
+        return `<label class="inline" style="justify-content:space-between">
+          <span class="row"><input type="checkbox" data-part="${a.agent_id}" ${chkBox?'checked':''} ${!ok?'disabled':''}>
+          ${esc(a.agent_id)} <span class="badge ${a.source_type==='real'?'real':'sim'}">${a.source_type.toUpperCase()}</span></span>
+          <span class="muted" style="font-size:11px">${phrase(a)}</span>
+        </label>`;
+      }).join('')}
+    </div>
+    ${pkg.spatial_type !== 'none' ? `
+    <div class="sec">
+      <h3>空间输入 · ${pkg.spatial_type} <span class="seg" id="mdFrame"><button type="button" data-fr="LOCAL_ENU" aria-pressed="${state.missionFrame==='LOCAL_ENU'}">ENU</button><button type="button" data-fr="WGS84" aria-pressed="${state.missionFrame==='WGS84'}">WGS84</button></span></h3>
+      <div class="row spread">
+        <span class="muted" style="font-size:12px">已标绘 ${state.missionPoly.length} 个顶点</span>
+        <div class="row">
+          <button class="sm" id="mdUseSample">示例 24×12</button>
+          <button class="sm primary" id="mdDraw">去地图标绘</button>
+        </div>
+      </div>
+      ${state.missionFrame === 'WGS84' ? '<small class="cyan" style="display:block;margin-top:5px">locked_enu_origin: (32.0603, 118.7969, 18.5m)</small>' : ''}
+    </div>` : ''}
+    <div class="sec">
+      <h3>实时 4 步预检</h3>
+      <div class="card ${chk.ok?'ok':chk.error_code===3002?'warn':'err'}">
+        <strong>${chk.ok ? '✓ 预检通过' : `[${chk.error_code}] ${esc(chk.message)}`}</strong>
+        ${chk.error_code === 3002 ? `
+          <div style="margin-top:8px">
+            <button class="primary sm wide" style="margin-bottom:7px" id="mdFixAll">一键补齐全部缺失能力 (${chk.suggested_actions.length})</button>
+            ${chk.suggested_actions.map((s, i) => `
+              <div class="row spread" style="padding:4px 0;border-top:1px dashed var(--line);font-size:11.5px">
+                <div><b>${esc(s.agent_id)}</b> · ${esc(s.capability)}<small class="mono" style="display:block">${esc(s.package_id)}</small></div>
+                <button class="sm" data-sug="${i}">${s.action_type==='start_service'?'启动服务':'激活原语'}</button>
+              </div>
+            `).join('')}
+          </div>` : ''}
+      </div>
+    </div>
+    <button class="primary wide" id="mdStartBtn" ${!chk.ok?'disabled':''}>启动任务 (POST /api/runs)</button>
+  `;
+
+  const bb = $('#mdBackBoard'); if (bb) bb.onclick = () => { state.missionBoard = true; renderMissionDrawer(); };
+  $('#mdPkg').onchange = (e) => {
+    state.missionPkg = e.target.value;
+    state.missionParams = { ...CATALOG[state.missionPkg].default_params };
+    renderMissionDrawer();
+  };
+  body.querySelectorAll('[data-param]').forEach((inp) => inp.oninput = () => { state.missionParams[inp.dataset.param] = Number(inp.value); });
+  body.querySelectorAll('[data-part]').forEach((cb) => cb.onchange = () => {
+    const id = cb.dataset.part;
+    state.missionParticipants = cb.checked ? [...new Set([...state.missionParticipants, id])] : state.missionParticipants.filter((x) => x !== id);
+    renderAll();
+  });
+  const mf = $('#mdFrame'); if (mf) mf.querySelectorAll('button').forEach((b) => b.onclick = () => { state.missionFrame = b.dataset.fr; renderMissionDrawer(); });
+  const us = $('#mdUseSample'); if (us) us.onclick = () => { state.missionPoly = clone(SAMPLE_POLY); renderMissionDrawer(); };
+  const dr = $('#mdDraw'); if (dr) dr.onclick = () => beginDrawing('mission');
+  const fa = $('#mdFixAll'); if (fa) fa.onclick = () => applySuggestions(chk.suggested_actions);
+  body.querySelectorAll('[data-sug]').forEach((b) => b.onclick = () => applySuggestions([chk.suggested_actions[Number(b.dataset.sug)]]));
+  $('#mdStartBtn').onclick = () => startMission(state.missionPkg, state.missionParticipants, state.missionPoly, state.missionParams);
+}
+
+function renderServicesDrawer() {
+  $('#drawerTitle').textContent = '服务与算法包库';
+  const svcs = Object.values(state.activeServices);
+  const onlineIds = Object.values(state.agents).filter((a) => eligible(a)).map((a) => a.agent_id);
+  $('#drawerBody').innerHTML = `
+    <div class="sec">
+      <h3>活跃常驻服务 (${svcs.length})</h3>
+      ${svcs.length ? svcs.map((s) => `
+        <div class="card row spread">
+          <div><b>${esc(s.package_id)}</b><small class="mono" style="display:block">${esc(Object.keys(s.participants).join(', '))} · ${s.status}</small></div>
+          <button class="danger sm" data-stopsvc="${s.run_id}">停止</button>
+        </div>
+      `).join('') : '<div class="muted" style="font-size:12px;margin-bottom:8px">暂无运行中常驻服务</div>'}
+      <div class="card">
+        <div style="font-size:12px;font-weight:600;margin-bottom:6px">手动启动感知服务</div>
+        <div class="row">
+          <select id="svcPkg" style="margin:0;flex:1"><option value="pkg.template.minimal_service">minimal_service (vision.target_detect)</option></select>
+          <button class="primary sm" id="svcStartBtn">启动</button>
+        </div>
+        <small style="display:block;margin-top:4px">目标：${esc(onlineIds.join(' / ') || '无可用设备')}</small>
+      </div>
+    </div>
+    <div class="sec">
+      <h3>双端包清单与双哈希核对</h3>
+      ${Object.values(CATALOG).map((p) => {
+        const mismatches = [];
+        if (p.component_hashes.agent) {
+          Object.values(state.agents).forEach((a) => {
+            const inst = a.installed_packages.find((x) => x.package_id === p.package_id);
+            if (inst && inst.component_hashes.agent !== p.component_hashes.agent) mismatches.push(a.agent_id);
+          });
+        }
+        return `<div class="card ${mismatches.length ? 'err' : ''}">
+          <div class="row spread"><b>${esc(p.package_id)}</b><span class="badge type">${p.kind}</span></div>
+          <small>${esc(p.name)} · v${p.version}</small>
+          <div class="hash-box mono">
+            manifest: ${p.manifest_hash}<br>
+            ${Object.entries(p.component_hashes).map(([r,h])=>`${r}: ${h}`).join('<br>')}
+          </div>
+          ${mismatches.length ? `<div class="bad" style="font-size:11px;margin-top:5px">⚠ 4003 摘要漂移：${esc(mismatches.join(', '))}</div>` : ''}
+        </div>`;
+      }).join('')}
+    </div>
+  `;
+  $('#drawerBody').querySelectorAll('[data-stopsvc]').forEach((b) => b.onclick = () => stopService(b.dataset.stopsvc));
+  $('#svcStartBtn').onclick = () => startService($('#svcPkg').value, onlineIds.filter((id) => state.agents[id].source_type === 'sim'));
+}
+
+function renderEventsDrawer() {
+  $('#drawerTitle').textContent = '系统事件与告警 (500 环)';
+  const list = state.events.slice().reverse().filter((e) => {
+    if (state.eventsFilter === 'critical') return e.severity === 'CRITICAL';
+    if (state.eventsFilter === 'warn') return ['WARN','ERROR','CRITICAL'].includes(e.severity);
+    return true;
+  });
+  $('#drawerBody').innerHTML = `
+    <div class="row spread" style="margin-bottom:8px">
+      <div class="seg" id="evtFilt">
+        <button data-ef="all" aria-pressed="${state.eventsFilter==='all'}">全部</button>
+        <button data-ef="warn" aria-pressed="${state.eventsFilter==='warn'}">告警+</button>
+        <button data-ef="critical" aria-pressed="${state.eventsFilter==='critical'}">CRITICAL</button>
+      </div>
+      <span class="muted" style="font-size:11px">${list.length} 条</span>
+    </div>
+    <div class="card">
+      <div style="font-size:11px;color:var(--muted);margin-bottom:6px">原型告警预览（仅本地演示）：</div>
+      <div class="row wrap">
+        <button class="sm danger" id="simTimeoutBtn">模拟 TIMEOUT_UNKNOWN</button>
+        <button class="sm hold" id="simLostBtn">模拟 CONTROL_LOST</button>
+      </div>
+    </div>
+    ${list.map((e) => {
+      const cls = e.severity === 'CRITICAL' ? 'critical' : e.severity === 'WARN' ? 'warn' : '';
+      return `<div class="evt-item ${cls}" data-evtsrc="${esc(e.source)}">
+        <div class="row spread">
+          <strong class="${e.severity==='CRITICAL'?'bad':e.severity==='WARN'?'amber':''}">${esc(e.severity)} · ${esc(e.code)}</strong>
+          <small class="mono">${timeStr(e.timestamp_ms)}</small>
+        </div>
+        <div>${esc(e.title)}</div>
+        <small class="mono">${esc(e.source)}${e.run_id ? ' · ' + esc(e.run_id) : ''}</small>
+      </div>`;
+    }).join('')}
+  `;
+  $('#evtFilt').querySelectorAll('button').forEach((b) => b.onclick = () => { state.eventsFilter = b.dataset.ef; renderEventsDrawer(); });
+  $('#simTimeoutBtn').onclick = () => {
+    state.warnings = ['agt-uav01'];
+    pushEvent('EMERGENCY_TIMEOUT', 'CRITICAL', 'agt-uav01', '急停反馈超时，结果未知，严禁自动重试');
+    renderAll();
+  };
+  $('#simLostBtn').onclick = () => {
+    const a = state.agents['agt-uav01'];
+    a.control_state = 'DETACHED'; a.telemetry.flight_mode = 'HOLD';
+    pushEvent('CONTROL_LOST', 'CRITICAL', 'agt-uav01', 'OFFBOARD 非预期掉出，已切 DETACHED 禁静默重进');
+    renderAll();
+  };
+  $('#drawerBody').querySelectorAll('[data-evtsrc]').forEach((el) => el.onclick = () => {
+    if (state.agents[el.dataset.evtsrc]) { state.selected = el.dataset.evtsrc; renderAll(); }
+  });
+}
+
+function renderAiHistoryDrawer() {
+  $('#drawerTitle').textContent = 'AI 调度会话历史';
+  $('#drawerHeadExtra').innerHTML = `<button class="primary sm" id="aiHistNewBtn">＋ 新对话</button>`;
+  $('#aiHistNewBtn').onclick = createNewAiSession;
+  $('#drawerBody').innerHTML = `
+    <div class="sec">
+      <h3>会话记录 (${state.aiSessions.length})</h3>
+      ${state.aiSessions.map((s) => `
+        <div class="session-item ${s.id===state.aiActiveSessionId?'active':''}" data-sid="${s.id}">
+          <div class="row spread">
+            <div class="session-title">${esc(s.title)}</div>
+            <button class="ghost sm" data-del="${s.id}" title="删除">×</button>
+          </div>
+          <small class="mono">${s.messages.length} 条消息 · ${timeStr(s.updatedAt)}</small>
+        </div>
+      `).join('')}
+    </div>
+    <div class="sec">
+      <h3>AI 引擎设置（架构预留）</h3>
+      <div class="card">
+        <label style="margin-top:0">当前调度引擎
+          <select id="aiProvSel">
+            <option value="local" ${state.aiProvider==='local'?'selected':''}>内置规则引擎（离线可用）</option>
+            <option value="llm" ${state.aiProvider==='llm'?'selected':''}>外部 LLM API（OpenAI 兼容，预留）</option>
+          </select>
+        </label>
+        <div id="aiLlmFields" class="${state.aiProvider==='llm'?'':'hidden'}">
+          <label>Endpoint<input id="aiEp" placeholder="https://api.openai.com/v1/chat/completions" value="${esc(state.aiLlmCfg.endpoint)}"></label>
+          <label>Model<input id="aiModel" value="${esc(state.aiLlmCfg.model)}"></label>
+          <label>API Key<input id="aiKey" type="password" placeholder="仅保存于本机浏览器"></label>
+        </div>
+        <small style="display:block;margin-top:6px">已挂载 Tool Schema：13 个地面 REST + 地图高亮/标绘/选机工具；AI 仅生成草案与预检，飞行动作必须人工点击确认。</small>
+      </div>
+    </div>
+  `;
+  $('#drawerBody').querySelectorAll('[data-sid]').forEach((el) => el.onclick = (e) => {
+    if (e.target.dataset.del) return;
+    state.aiActiveSessionId = el.dataset.sid;
+    state.aiOpen = true;
+    renderAll();
+  });
+  $('#drawerBody').querySelectorAll('[data-del]').forEach((b) => b.onclick = (e) => {
+    e.stopPropagation();
+    state.aiSessions = state.aiSessions.filter((s) => s.id !== b.dataset.del);
+    if (!state.aiSessions.length) createNewAiSession();
+    else state.aiActiveSessionId = state.aiSessions[0].id;
+    saveAiSessions(); renderAll();
+  });
+  $('#aiProvSel').onchange = (e) => {
+    state.aiProvider = e.target.value;
+    safeSet('swarmos_ai_provider', state.aiProvider);
+    renderAiHistoryDrawer(); renderAiPopover();
+  };
+}
+
+function renderNetwork() {
+  const nv = $('#networkView');
+  nv.style.gridTemplateRows = state.netFull ? '1fr' : `${state.netSplit}% 12px minmax(0,1fr)`;
+  $('#netListPane').classList.toggle('hidden', state.netFull);
+  $('#netSplitter').classList.toggle('hidden', state.netFull);
+
+  const list = Object.values(state.agents);
+  const issueFn = (a) => !a.agent_online || !a.device_connected || a.conflict || a.reconciling || a.telemetry_freshness !== 'FRESH';
+  $('#netStatTotal').textContent = `登记 ${list.length}`;
+  $('#netStatOnline').textContent = `在线 ${list.filter((a) => a.agent_online).length}`;
+  $('#netStatIssue').textContent = `异常 ${list.filter(issueFn).length}`;
+
+  const vis = list.filter((a) => {
+    if (state.netFilter === 'online') return a.agent_online;
+    if (state.netFilter === 'real') return a.source_type === 'real';
+    if (state.netFilter === 'issue') return issueFn(a);
+    return true;
+  });
+
+  $('#netTableBody').innerHTML = vis.map((a) => {
+    const svcs = Object.values(state.activeServices).filter((s) => s.participants[a.agent_id]);
+    const main = isRunning(state.currentMainRun) && state.currentMainRun.participants[a.agent_id] ? state.currentMainRun.package_id : '—';
+    return `<tr aria-selected="${state.topoSelected?.id===a.agent_id}" data-row="${a.agent_id}">
+      <td><b>${esc(a.agent_id)}</b><small style="display:block">${esc(a.device_id)}</small></td>
+      <td><span class="badge type">${a.device_type}</span> <span class="badge ${a.source_type==='real'?'real':'sim'}">${a.source_type}</span> <span class="muted mono">${esc(a.adapter_type)}</span></td>
+      <td>
+        <span class="badge ${a.agent_online?'ok':'unk'}">${a.agent_online?'在线':'离线'}</span>
+        <span class="badge ${a.device_connected?'ok':'err'}">${a.device_connected?'已连飞控':'断连'}</span>
+        ${a.telemetry?.rc_override ? '<span class="badge err">RC接管</span>' : ''}
+        ${a.conflict ? '<span class="badge err">冲突</span>' : ''}
+      </td>
+      <td class="mono">${esc(a.telemetry?.flight_mode || '—')} / ${a.control_state}</td>
+      <td class="mono">${fmt(a.rtt_ms)} ms <span class="${a.telemetry_freshness==='FRESH'?'good':'bad'}">${a.telemetry_freshness}</span></td>
+      <td class="mono">${a.context_epoch}</td>
+      <td class="mono">${esc(main)}${svcs.map((s)=>`<small style="display:block">${esc(s.package_id)}</small>`).join('')}</td>
+      <td>
+        <button class="ghost sm" data-edit="${a.agent_id}">配置</button>
+        <button class="ghost sm cyan" data-push="${a.agent_id}">推送</button>
+        <button class="ghost sm" data-disc="${a.agent_id}" ${!a.agent_online?'disabled':''}>断开</button>
+        ${a.conflict ? `<button class="ghost sm" data-clr="${a.agent_id}">解冲突</button>` : ''}
+        <button class="ghost sm bad" data-rm="${a.agent_id}">移除</button>
+      </td>
+    </tr>`;
+  }).join('');
+
+  $('#netTableBody').querySelectorAll('[data-row]').forEach((tr) => tr.onclick = (e) => {
+    if (e.target.closest('button')) return;
+    const id = tr.dataset.row;
+    const pos = topoPositions();
+    state.topoSelected = { id, kind: 'Agent' };
+    if (pos[id]) state.topoCam = { center: { ...pos[id] }, zoom: Math.max(0.9, topoLastView.zoom || 0.9) };
+    renderNetwork();
+  });
+  $('#netTableBody').querySelectorAll('[data-edit]').forEach((b) => b.onclick = () => openDeviceModal(state.agents[b.dataset.edit]));
+  $('#netTableBody').querySelectorAll('[data-push]').forEach((b) => b.onclick = () => {
+    selectDeployPreset(b.dataset.push);
+    state.drawer = 'deploy';
+    renderAll();
+  });
+  $('#netTableBody').querySelectorAll('[data-disc]').forEach((b) => b.onclick = () => {
+    const a = state.agents[b.dataset.disc];
+    a.agent_online = false; a.device_connected = false; a.telemetry_freshness = 'STALE';
+    pushEvent('AGENT_OFFLINE', 'WARN', a.agent_id, '手动断开连接，Agent 可退避重连');
+    renderAll();
+  });
+  $('#netTableBody').querySelectorAll('[data-clr]').forEach((b) => b.onclick = () => { state.agents[b.dataset.clr].conflict = false; renderAll(); });
+  $('#netTableBody').querySelectorAll('[data-rm]').forEach((b) => b.onclick = () => {
+    const id = b.dataset.rm;
+    if (isRunning(state.currentMainRun) && state.currentMainRun.participants[id]) { toast('5001 · DEVICE_BUSY 运行中禁删'); return; }
+    delete state.agents[id];
+    state.missionParticipants = state.missionParticipants.filter((x) => x !== id);
+    if (state.selected === id) state.selected = null;
+    toast(`已移除 ${id}`); renderAll();
+  });
+  renderTopoCard();
+  drawTopology();
+}
+
+function renderTopoCard() {
+  const card = $('#topoCard');
+  const sel = state.topoSelected;
+  const a = sel && sel.kind !== 'Ground' ? state.agents[sel.id] : null;
+  const show = !!sel && (sel.kind === 'Ground' || !!a);
+  card.classList.toggle('hidden', !show);
+  if (!show) return;
+  card.innerHTML = `
+    <div class="row spread" style="margin-bottom:5px;align-items:flex-start">
+      <div>${topoDetailsHtml(sel)}</div>
+      <button class="ghost sm" id="tcClose">×</button>
+    </div>
+    ${a ? `
+    <div class="row wrap" style="margin-top:9px">
+      <button class="sm primary" id="tcFocus">在地图检视</button>
+      <button class="sm" id="tcEdit">配置</button>
+      <button class="sm" id="tcPush">推送部署</button>
+      <button class="sm hold" id="tcDisc" ${!a.agent_online ? 'disabled' : ''}>断开</button>
+    </div>` : ''}
+  `;
+  $('#tcClose').onclick = () => { state.topoSelected = null; renderTopoCard(); drawTopology(); };
+  if (a) {
+    $('#tcFocus').onclick = () => { state.drawer = null; state.selected = a.agent_id; renderAll(); };
+    $('#tcEdit').onclick = () => openDeviceModal(a);
+    $('#tcPush').onclick = () => { selectDeployPreset(a.agent_id); state.drawer = 'deploy'; renderAll(); };
+    $('#tcDisc').onclick = () => {
+      a.agent_online = false; a.device_connected = false; a.telemetry_freshness = 'STALE';
+      pushEvent('AGENT_OFFLINE', 'WARN', a.agent_id, '手动断开连接，Agent 可退避重连');
+      renderAll();
+    };
+  }
+}
+
+// ---------- AI Copilot ----------
+function createNewAiSession() {
+  const s = { id: uid('chat'), title: '新调度对话', updatedAt: nowMs(), runId: null, messages: [] };
+  state.aiSessions.unshift(s);
+  state.aiActiveSessionId = s.id;
+  state.aiOpen = true;
+  saveAiSessions();
+  renderAll();
+  $('#aiInput').focus();
+}
+
+function parseNaturalLanguage(text) {
+  const q = text.trim();
+  const s = currentSession();
+  if (s.messages.length === 0) s.title = q.slice(0, 18) + (q.length > 18 ? '…' : '');
+  s.messages.push({ id: uid('m'), role: 'user', text: q, ts: nowMs() });
+  s.updatedAt = nowMs();
+
+  let reply = null;
+  if (/停止|取消任务|stop/i.test(q)) {
+    if (isRunning(state.currentMainRun)) {
+      stopMission();
+      reply = { text: '已停止当前主任务并完成本地回收。' };
+    } else reply = { text: '当前没有正在运行的主任务。' };
+  } else if (/异常|诊断|健康|检查|状态/.test(q)) {
+    const bad = Object.values(state.agents).filter((a) => !eligible(a) || a.control_state === 'HOLDING');
+    if (!bad.length) reply = { text: '当前所有在线设备状态健康，均为 FRESH 且无保护触发。' };
+    else reply = {
+      text: `检测到 ${bad.length} 台需关注设备：\n` + bad.map((a) =>
+        `• ${a.agent_id} (${a.source_type.toUpperCase()})：${phrase(a)} / mode=${a.telemetry?.flight_mode||'—'} / ${a.telemetry_freshness}`
+      ).join('\n'),
+    };
+  } else if (/巡检|patrol|起飞|区域/i.test(q)) {
+    const sizeM = q.match(/(\d+(?:\.\d+)?)\s*[x×*]\s*(\d+(?:\.\d+)?)/i);
+    const altM = q.match(/(?:高度|高|alt)\s*(\d+(?:\.\d+)?)/i);
+    const spM = q.match(/(?:间距|spacing)\s*(\d+(?:\.\d+)?)/i);
+    const w = sizeM ? Math.min(44, Math.max(8, Number(sizeM[1]))) : 24;
+    const h = sizeM ? Math.min(30, Math.max(6, Number(sizeM[2]))) : 12;
+    const alt = altM ? Math.max(0.5, Math.min(10, Number(altM[1]))) : 3.0;
+    const spacing = spM ? Math.max(2, Math.min(12, Number(spM[1]))) : 4.0;
+    const pts = [
+      { x_e_m: -w/2, y_n_m: -h/2 }, { x_e_m: w/2, y_n_m: -h/2 },
+      { x_e_m: w/2, y_n_m: h/2 }, { x_e_m: -w/2, y_n_m: h/2 },
+    ];
+    const parts = Object.values(state.agents).filter((a) => a.source_type === 'sim' && eligible(a)).slice(0, 2).map((a) => a.agent_id);
+    if (parts.length < 2) {
+      reply = { text: '当前可用仿真设备不足 2 台，请先在组网或右侧面板确认设备在线且处于 FRESH 状态。' };
+    } else {
+      state.previewOverlay = { points: pts, label: 'AI 规划预览' };
+      reply = {
+        text: `已解析为 **双机区域巡检 (C1)** 任务草案（${w}×${h}m、高度 ${alt}m、间距 ${spacing}m），并在地图用青色虚线高亮预览。请确认预检结果后手动点击执行。`,
+        plan: {
+          package_id: 'pkg.patrol.dual_area', participants: parts,
+          params: { lane_spacing_m: spacing, alt_rel_m: alt }, frame: 'LOCAL_ENU',
+          points: pts, risk: 'execute',
+        },
+      };
+    }
+  } else if (/服务|原语|启用|补齐/.test(q)) {
+    const sims = Object.values(state.agents).filter((a) => a.source_type === 'sim' && eligible(a)).map((a) => a.agent_id);
+    sims.forEach((id) => togglePrimitive(id, 'pkg.builtin.waypoint', true));
+    startService('pkg.template.minimal_service', sims);
+    reply = { text: `已为 ${sims.join('、')} 启用航点原语并启动 minimal_service 感知服务。` };
+  } else if (/集中式|分布式|混合/.test(q)) {
+    const pkgId = /集中式/.test(q) ? 'pkg.template.minimal_centralized' : /分布式/.test(q) ? 'pkg.template.minimal_distributed' : 'pkg.template.minimal_hybrid';
+    const parts = Object.values(state.agents).filter((a) => a.source_type === 'sim' && eligible(a)).slice(0, 2).map((a) => a.agent_id);
+    reply = {
+      text: `已生成 ${CATALOG[pkgId].name} 任务草案，请确认后启动。`,
+      plan: { package_id: pkgId, participants: parts, params: {}, frame: 'LOCAL_ENU', points: [], risk: 'execute' },
+    };
+  } else {
+    reply = { text: '当前为离线规则引擎，已支持识别：\n• “双机巡检 24x12 高度 4 米间距 4 米”\n• “检查异常设备”\n• “启用巡检所需服务与原语”\n• “运行纯集中式 / 纯分布式模板”\n• “停止当前任务”' };
+  }
+
+  s.messages.push({ id: uid('m'), role: 'assistant', ts: nowMs(), ...reply });
+  state.aiOpen = true;
+  saveAiSessions();
+  renderAll();
+}
+
+function renderAiPopover() {
+  const pop = $('#aiPopover');
+  pop.classList.toggle('hidden', !state.aiOpen || state.focus || state.drawer === 'network' || state.drawer === 'deploy');
+  if (pop.classList.contains('hidden')) return;
+  const s = currentSession();
+  $('#aiSessionTitle').textContent = s.title;
+  $('#aiEngineBadge').textContent = state.aiProvider === 'local' ? '内置规则引擎' : '外部 LLM (预留)';
+  const box = $('#aiMessages');
+  box.innerHTML = s.messages.length ? s.messages.map((m) => {
+    let planHtml = '';
+    if (m.plan) {
+      const p = m.plan;
+      const chk = runPreflight(p.package_id, p.participants, p.points, p.params);
+      planHtml = `<div class="plan-card" data-mid="${m.id}">
+        <div class="row spread">
+          <strong>${esc(CATALOG[p.package_id]?.name || p.package_id)}</strong>
+          <span class="badge ${p.risk==='execute'?'warn':'ok'}">风险：${p.risk==='execute'?'飞行执行 · 需人工确认':'只读'}</span>
+        </div>
+        <div class="plan-grid mono">
+          <div><span class="muted">participants:</span> ${esc(p.participants.join(', '))}</div>
+          <div><span class="muted">params:</span> ${esc(JSON.stringify(p.params))}</div>
+          <div><span class="muted">spatial:</span> ${p.points.length ? `${p.points.length} 顶点` : 'none'}</div>
+          <div><span class="muted">preflight:</span> <span class="${chk.ok?'good':chk.error_code===3002?'amber':'bad'}">${chk.ok?'PASS':chk.error_code}</span></div>
+        </div>
+        ${chk.error_code === 3002 ? `<button class="sm hold wide" style="margin-bottom:7px" data-pfix="${m.id}">一键补齐缺失能力 (${chk.suggested_actions.length} 项建议)</button>` : ''}
+        <div class="row" style="justify-content:flex-end">
+          <button class="sm" data-pfill="${m.id}">填入任务中心</button>
+          <button class="primary sm" data-prun="${m.id}" ${!chk.ok?'disabled':''}>确认启动任务</button>
+        </div>
+      </div>`;
+    }
+    return `<div class="msg ${m.role}">
+      <div class="msg-bubble" style="white-space:pre-line">${esc(m.text)}</div>
+      ${planHtml}
+    </div>`;
+  }).join('') : `<div class="empty">输入自然语言开始调度，或点下方快捷指令。所有飞行指令均需经过真实预检与人工确认。</div>`;
+
+  $('#aiChips').innerHTML = [
+    '双机巡检 24x12 高度 4 米间距 4 米',
+    '检查异常设备',
+    '启用巡检所需服务与原语',
+    '运行纯分布式模板',
+  ].map((t) => `<button type="button" class="ai-chip" data-chip="${esc(t)}">${esc(t)}</button>`).join('');
+
+  box.scrollTop = box.scrollHeight;
+  box.querySelectorAll('[data-pfix]').forEach((b) => b.onclick = () => {
+    const m = s.messages.find((x) => x.id === b.dataset.pfix);
+    const chk = runPreflight(m.plan.package_id, m.plan.participants, m.plan.points, m.plan.params);
+    applySuggestions(chk.suggested_actions);
+  });
+  box.querySelectorAll('[data-pfill]').forEach((b) => b.onclick = () => {
+    const m = s.messages.find((x) => x.id === b.dataset.pfill);
+    state.missionPkg = m.plan.package_id;
+    state.missionParticipants = [...m.plan.participants];
+    state.missionParams = { ...m.plan.params };
+    if (m.plan.points.length) state.missionPoly = clone(m.plan.points);
+    state.previewOverlay = null;
+    state.missionBoard = false;
+    state.drawer = 'mission';
+    renderAll();
+  });
+  box.querySelectorAll('[data-prun]').forEach((b) => b.onclick = () => {
+    const m = s.messages.find((x) => x.id === b.dataset.prun);
+    const run = startMission(m.plan.package_id, m.plan.participants, m.plan.points, m.plan.params);
+    if (run) { s.runId = run.run_id; state.aiOpen = false; saveAiSessions(); renderAll(); }
+  });
+  $('#aiChips').querySelectorAll('[data-chip]').forEach((b) => b.onclick = () => parseNaturalLanguage(b.dataset.chip));
+}
+
+// ---------- Device Modal ----------
+let editingAgent = null;
+let yamlMode = 'sim';
+function genToken() {
+  if (window.crypto?.getRandomValues) {
+    return Array.from(window.crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  return Array.from({ length: 32 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+}
+function updateYamlPreview() {
+  const id = $('#devAgentId').value.trim() || 'agt-uav03';
+  const did = $('#devDeviceId').value.trim() || ('dev-' + id.replace(/^agt-/, ''));
+  const type = $('#devType').value;
+  const src = $('#devSource').value;
+  const tok = $('#devToken').value || '<保持本地原凭据>';
+  const base = `agent_id: "${id}"\ndevice_id: "${did}"\ndevice_type: "${type}"\nsource_type: "${src}"\ndevice_token: "${tok}"\nground_url: "${state.groundUrl.replace(/^http/, 'ws')}"\n`;
+  $('#devYamlPre').textContent = yamlMode === 'px4'
+    ? base + `adapter_type: "px4_bridge"\nadapter_config:\n  ros_distro: "noetic"\n  bridge_socket: "/run/swarm/px4_bridge_${did}.sock"\n  state_timeout_ms: 1500\n  cmd_timeout_s: 5.0\n  max_speed_mps: 2.0\n  offboard_confirm_timeout_s: 1.0`
+    : base + `adapter_type: "sim"`;
+}
+function openDeviceModal(agent = null) {
+  editingAgent = agent;
+  $('#devModalTitle').textContent = agent ? `配置设备 · ${agent.agent_id}` : '接入新设备';
+  $('#devAgentId').value = agent?.agent_id || '';
+  $('#devAgentId').disabled = !!agent;
+  $('#devDeviceId').value = agent?.device_id || '';
+  $('#devType').value = agent?.device_type || 'uav';
+  $('#devSource').value = agent?.source_type || 'sim';
+  $('#devToken').value = '';
+  $('#devTokenHint').textContent = agent ? '（留空不轮换，填写则断开旧连接）' : '（必填）';
+  $('#devModalStatus').textContent = '';
+  yamlMode = agent?.adapter_type === 'px4_bridge' ? 'px4' : 'sim';
+  $('#devYamlMode').querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.yaml === yamlMode)));
+  updateYamlPreview();
+  $('#deviceModalShade').classList.remove('hidden');
+}
+function closeDeviceModal() { $('#deviceModalShade').classList.add('hidden'); editingAgent = null; }
+
+// ---------- Onboard SSH Push & Deploy Simulator ----------
+const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+function depSyncFromInputs() {
+  const d = state.deploy;
+  d.host = $('#depHost').value.trim();
+  d.port = Number($('#depPort').value) || 22;
+  d.user = $('#depUser').value.trim() || 'pilot';
+  d.remoteDir = $('#depRemoteDir').value.trim() || '~/swarmos';
+  d.keyPath = $('#depKeyPath').value.trim() || '~/.ssh/id_ed25519';
+  d.password = $('#depPass').value;
+  d.rosRoute = $('#depRosRoute').value;
+  d.agentId = $('#depAgentId').value.trim() || 'agt-uav01';
+  d.groundWs = $('#depGroundWs').value.trim() || 'ws://192.168.1.10:8765';
+  d.pkgId = $('#depPkgSelect').value || 'pkg.patrol.dual_area';
+}
+function appendTerm(text, cls = '') {
+  state.deploy.logs.push({ cls, text });
+  if (state.deploy.logs.length > 400) state.deploy.logs.shift();
+  const out = $('#depTermOut');
+  if (!out) return;
+  const line = document.createElement('div');
+  line.className = 'term-line' + (cls ? ' ' + cls : '');
+  line.textContent = text;
+  out.appendChild(line);
+  out.scrollTop = out.scrollHeight;
+}
+function renderDeployTerm() {
+  const out = $('#depTermOut');
+  if (!out) return;
+  out.innerHTML = state.deploy.logs.map((l) => `<div class="term-line ${l.cls || ''}">${esc(l.text)}</div>`).join('');
+  out.scrollTop = out.scrollHeight;
+}
+function selectDeployPreset(presetId) {
+  const d = state.deploy;
+  d.targetPreset = presetId;
+  const a = state.agents[presetId];
+  if (a) {
+    d.agentId = a.agent_id;
+    d.rosRoute = a.adapter_type === 'px4_bridge' ? 'noetic' : 'sim_only';
+    const ipMap = { 'agt-uav01': '192.168.1.21', 'agt-uav02': '192.168.1.22', 'agt-sim01': '127.0.0.1', 'agt-sim02': '127.0.0.1' };
+    if (ipMap[a.agent_id]) d.host = ipMap[a.agent_id];
+  }
+  d.connected = false;
+  d.pingStatus = 'idle';
+  d.pingText = '未检测';
+  renderDeployView();
+}
+function renderDeployView() {
+  const d = state.deploy;
+  const presetSel = $('#depTargetPreset');
+  const agents = Object.values(state.agents);
+  presetSel.innerHTML = agents.map((a) =>
+    `<option value="${a.agent_id}" ${d.targetPreset===a.agent_id?'selected':''}>${esc(a.agent_id)} (${a.source_type.toUpperCase()})</option>`
+  ).join('') + `<option value="custom" ${d.targetPreset==='custom'?'selected':''}>自定义机载电脑</option>`;
+
+  const pkgSel = $('#depPkgSelect');
+  if (!pkgSel.options.length) {
+    pkgSel.innerHTML = Object.values(CATALOG).map((p) => `<option value="${p.package_id}">${esc(p.package_id)} · ${esc(p.name)}</option>`).join('');
+  }
+  pkgSel.value = d.pkgId;
+  $('#depPkgField').classList.toggle('hidden', d.mode !== 'pkg');
+
+  $('#depHost').value = d.host;
+  $('#depPort').value = String(d.port);
+  $('#depUser').value = d.user;
+  $('#depRemoteDir').value = d.remoteDir;
+  $('#depKeyPath').value = d.keyPath;
+  $('#depRosRoute').value = d.rosRoute;
+  $('#depAgentId').value = d.agentId;
+  $('#depGroundWs').value = d.groundWs;
+
+  $('#depAuthSeg').querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.auth === d.authMode)));
+  $('#depKeyField').classList.toggle('hidden', d.authMode !== 'key');
+  $('#depPassField').classList.toggle('hidden', d.authMode !== 'password');
+  $('#depModeSeg').querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.dmode === d.mode)));
+
+  const ps = $('#depPingStat');
+  ps.textContent = d.pingText;
+  ps.className = 'badge ' + (d.pingStatus === 'ok' ? 'ok' : d.pingStatus === 'fail' ? 'err' : d.pingStatus === 'running' ? 'warn' : 'unk');
+
+  const cb = $('#depConnBadge');
+  cb.textContent = d.connecting ? 'SSH 握手中…' : d.connected ? `已连接 ${d.user}@${d.host}` : 'SSH 未连接';
+  cb.className = 'badge ' + (d.connected ? 'ok' : d.connecting ? 'warn' : 'unk');
+
+  $('#depConnectBtn').disabled = d.connecting || d.pushing;
+  $('#depDisconnectBtn').disabled = !d.connected || d.pushing;
+  $('#depPushBtn').disabled = d.pushing;
+  $('#depAbortBtn').disabled = !d.pushing;
+
+  $('#depPipeline').querySelectorAll('.pipe-step').forEach((el) => {
+    const i = Number(el.dataset.step);
+    el.className = 'pipe-step ' + (d.stepFailed === i ? 'fail' : d.step > i ? 'done' : d.step === i ? 'curr' : '');
+  });
+  $('#depProgFill').style.width = `${d.progress}%`;
+  $('#depProgPct').textContent = `${Math.round(d.progress)}%`;
+  $('#depProgDetail').textContent = d.detail;
+  $('#depProgMeta').textContent = `速率 ${d.speed} · 耗时 ${d.elapsedS.toFixed(1)}s`;
+
+  $('#depTermPrompt').textContent = `${d.user}@${d.host || 'host'}:${d.remoteDir}`;
+  $('#depTermDot').style.color = d.connected ? '#22c55e' : d.connecting ? '#f59e0b' : '#64748b';
+  $('#depTermState').textContent = d.connected ? '已连接 (模拟)' : '离线终端';
+  $('#depTermState').className = 'badge ' + (d.connected ? 'ok' : 'unk');
+  renderDeployTerm();
+}
+function buildDeployScript() {
+  depSyncFromInputs();
+  const d = state.deploy;
+  const air = `${d.user}@${d.host}`;
+  const sshOpt = d.port !== 22 ? `-p ${d.port} ` : '';
+  const rsyncE = d.port !== 22 ? `-e "ssh -p ${d.port}" ` : '';
+  const pkgLine = d.mode === 'pkg'
+    ? `rsync -av ${rsyncE}--exclude='__pycache__/' algo_packages/main_tasks/patrol_dual_area/ "${air}:${d.remoteDir}/algo_packages/main_tasks/patrol_dual_area/"`
+    : d.mode === 'yaml'
+      ? `scp ${d.port!==22?'-P '+d.port+' ':''}configs/agent.yaml "${air}:${d.remoteDir}/configs/agent.yaml"`
+      : `rsync -av ${rsyncE}--exclude='__pycache__/' --exclude='*.key' --exclude='.env' --exclude='build/' --exclude='install/' --exclude='devel/' --exclude='log/' --exclude='ground.yaml' --exclude='agent.yaml' --exclude='*.pem' environment.yml packages apps algo_packages configs ros_drivers "${air}:${d.remoteDir}/"`;
+  return `ssh ${sshOpt}${air} 'mkdir -p ${d.remoteDir} && id -nG'\n${pkgLine}\nssh ${sshOpt}${air} 'cd ${d.remoteDir} && conda activate swarmos && python -m swarm_agent --config configs/agent.yaml'`;
+}
+async function runDepPing() {
+  depSyncFromInputs();
+  const d = state.deploy;
+  if (!d.host) { toast('请先输入机载 IP 或主机名'); return; }
+  const unreachable = /\.99$/.test(d.host) || !/^([a-zA-Z0-9.-]+)$/.test(d.host);
+  d.pingStatus = 'running';
+  d.pingText = '探测中…';
+  renderDeployView();
+  appendTerm(`$ ping -c 4 ${d.host}`, 'cmd');
+  appendTerm(`PING ${d.host} (${d.host}) 56(84) bytes of data.`, 'dim');
+  const rtts = [];
+  for (let i = 1; i <= 4; i++) {
+    await delay(170);
+    if (unreachable) {
+      appendTerm(`Request timeout for icmp_seq ${i - 1}`, 'err');
+    } else {
+      const ms = +(1.6 + Math.random() * 1.9).toFixed(2);
+      rtts.push(ms);
+      appendTerm(`64 bytes from ${d.host}: icmp_seq=${i - 1} ttl=64 time=${ms} ms`);
+    }
+  }
+  if (unreachable) {
+    d.pingStatus = 'fail';
+    d.pingText = '超时不可达';
+    appendTerm(`--- ${d.host} ping statistics ---\n4 packets transmitted, 0 received, 100% packet loss`, 'err');
+    toast(`Ping ${d.host} 超时不可达`);
+  } else {
+    const avg = (rtts.reduce((a, b) => a + b, 0) / rtts.length).toFixed(2);
+    d.pingStatus = 'ok';
+    d.pingText = `4/4 通 · ${avg} ms`;
+    appendTerm(`--- ${d.host} ping statistics ---\n4 packets transmitted, 4 received, 0% packet loss, avg=${avg} ms`, 'ok');
+  }
+  renderDeployView();
+}
+async function runDepSshConnect() {
+  depSyncFromInputs();
+  const d = state.deploy;
+  if (!d.host) { toast('请先填写机载 IP'); return; }
+  if (d.authMode === 'password' && !d.password) { toast('请输入 SSH 密码或切换为 SSH 密钥'); return; }
+  d.connecting = true;
+  renderDeployView();
+  const portFlag = d.port !== 22 ? ` -p ${d.port}` : '';
+  appendTerm(`$ ssh${portFlag} ${d.user}@${d.host}`, 'cmd');
+  await delay(260);
+  if (/\.99$/.test(d.host)) {
+    d.connecting = false;
+    d.connected = false;
+    appendTerm(`ssh: connect to host ${d.host} port ${d.port}: Connection timed out`, 'err');
+    toast('SSH 连接超时，请检查 IP 与 sshd 状态');
+    renderDeployView();
+    return;
+  }
+  appendTerm(`ED25519 host key fingerprint: SHA256:Swarm0S9xDemoFp42kL7mP1qR8vT`, 'dim');
+  await delay(180);
+  const osVer = d.rosRoute === 'humble' ? 'Ubuntu 22.04.4 LTS (ROS 2 Humble)' : d.rosRoute === 'noetic' ? 'Ubuntu 20.04.6 LTS (ROS 1 Noetic)' : 'Linux x86_64 (Sim Only)';
+  appendTerm(`Connected to ${d.user}@${d.host} · ${osVer}`, 'ok');
+  appendTerm(`groups: ${d.user} sudo dialout video | conda: swarmos ready`, 'dim');
+  d.connecting = false;
+  d.connected = true;
+  toast(`已连接 ${d.user}@${d.host}`);
+  renderDeployView();
+}
+async function runDepPush() {
+  depSyncFromInputs();
+  const d = state.deploy;
+  if (d.pushing) return;
+  if (!d.host) { toast('请先输入机载 IP'); return; }
+  d.pushing = true;
+  d.abortRequested = false;
+  d.step = 0; d.stepFailed = -1; d.progress = 4; d.detail = '检查局域网与 SSH 握手…'; d.speed = '—'; d.elapsedS = 0;
+  const t0 = performance.now();
+  const tickTimer = setInterval(() => {
+    d.elapsedS = (performance.now() - t0) / 1000;
+    const meta = $('#depProgMeta');
+    if (meta) meta.textContent = `速率 ${d.speed} · 耗时 ${d.elapsedS.toFixed(1)}s`;
+  }, 100);
+  const setProg = (step, pct, detail, speed = d.speed) => {
+    d.step = step; d.progress = pct; d.detail = detail; d.speed = speed;
+    $('#depPipeline').querySelectorAll('.pipe-step').forEach((el) => {
+      const i = Number(el.dataset.step);
+      el.className = 'pipe-step ' + (d.stepFailed === i ? 'fail' : d.step > i ? 'done' : d.step === i ? 'curr' : '');
+    });
+    $('#depProgFill').style.width = `${pct}%`;
+    $('#depProgPct').textContent = `${Math.round(pct)}%`;
+    $('#depProgDetail').textContent = detail;
+    $('#depProgMeta').textContent = `速率 ${speed} · 耗时 ${d.elapsedS.toFixed(1)}s`;
+  };
+  const checkAbort = () => {
+    if (!d.abortRequested) return false;
+    d.stepFailed = d.step;
+    appendTerm('^C 部署已被操作员中止', 'warn');
+    d.detail = '已中止（远端已传输文件保留，未覆盖旧凭据）';
+    return true;
+  };
+  try {
+    renderDeployView();
+    // Step 0: connect if needed
+    if (!d.connected) {
+      appendTerm(`$ ssh -p ${d.port} ${d.user}@${d.host} 'mkdir -p ${d.remoteDir}'`, 'cmd');
+      await delay(300);
+      if (/\.99$/.test(d.host)) {
+        d.stepFailed = 0;
+        appendTerm(`ssh: connect to host ${d.host} port ${d.port}: Connection timed out`, 'err');
+        d.detail = '连接超时，请先确认 Ping 与 sshd';
+        return;
+      }
+      d.connected = true;
+      appendTerm(`SSH 会话已建立 · ED25519 指纹已核对`, 'ok');
+    }
+    if (checkAbort()) return;
+
+    // Step 1: env & groups
+    setProg(1, 16, '探测机载目录、dialout 权限与 Conda 环境…');
+    appendTerm(`$ ssh ${d.user}@${d.host} 'mkdir -p ${d.remoteDir} && id -nG && ls -d ~/miniconda3/envs/swarmos ~/anaconda3/envs/swarmos 2>/dev/null || true'`, 'cmd');
+    await delay(260);
+    appendTerm(`${d.user} sudo dialout | /home/${d.user}/miniconda3/envs/swarmos`, 'dim');
+    if (checkAbort()) return;
+
+    // Step 2: rsync transfer
+    const files = d.mode === 'yaml'
+      ? ['configs/agent.yaml (umask 077)']
+      : d.mode === 'pkg'
+        ? [`algo_packages/.../${d.pkgId}/manifest.yaml`, `algo_packages/.../${d.pkgId}/agent/main.py`, `algo_packages/.../${d.pkgId}/ground/main.py`]
+        : [
+            'environment.yml',
+            'packages/swarm_common/ (24 files)',
+            'packages/swarm_comm/ (18 files)',
+            'packages/swarm_sdk/ (14 files)',
+            'apps/swarm_agent/ (16 files)',
+            'algo_packages/ (6 templates + C1)',
+            'ros_drivers/bridges/start.sh',
+            d.rosRoute === 'humble' ? 'ros_drivers/ros2_drone_ws/' : 'ros_drivers/ros1_drone_ws/',
+          ];
+    appendTerm(`$ rsync -av --exclude='*.key' --exclude='ground.yaml' --exclude='agent.yaml' ... ${d.user}@${d.host}:${d.remoteDir}/`, 'cmd');
+    for (let i = 0; i < files.length; i++) {
+      const pct = 20 + ((i + 1) / files.length) * 48;
+      const spd = (8.4 + Math.random() * 14.2).toFixed(1) + ' MB/s';
+      setProg(2, pct, `同步 ${files[i]}`, spd);
+      appendTerm(`sending ${files[i]}`, 'dim');
+      await delay(190);
+      if (checkAbort()) return;
+    }
+    appendTerm(`sent 4.82 MB  received 18.4 KB  rsync done (已排除 *.key / ground.yaml)`, 'ok');
+
+    // Step 3: config & pip / ROS build
+    setProg(3, 76, '写入私有配置与安装依赖…');
+    if ($('#depOptYaml').checked || d.mode === 'yaml') {
+      appendTerm(`$ umask 077 && write ${d.remoteDir}/configs/agent.yaml (agent_id=${d.agentId}, ground_url=${d.groundWs})`, 'cmd');
+      await delay(180);
+      appendTerm(`wrote ${d.remoteDir}/configs/agent.yaml (mode 0600, token 已脱敏)`, 'ok');
+    }
+    if ($('#depOptPip').checked && d.mode !== 'yaml') {
+      setProg(3, 83, '执行 Conda 可编辑安装 (pip --no-deps -e)…');
+      appendTerm(`$ conda activate swarmos && python -m pip install --no-build-isolation --no-deps -e packages/swarm_common -e packages/swarm_comm -e packages/swarm_sdk -e apps/swarm_agent`, 'cmd');
+      await delay(280);
+      appendTerm(`Successfully installed swarm-common swarm-comm swarm-sdk swarm-agent`, 'ok');
+    }
+    if ($('#depOptRosBuild').checked) {
+      setProg(3, 89, d.rosRoute === 'humble' ? 'colcon build ROS 2 驱动工作区…' : 'catkin_make ROS 1 驱动工作区…');
+      const buildCmd = d.rosRoute === 'humble'
+        ? `cd ${d.remoteDir}/ros_drivers/ros2_drone_ws && colcon build`
+        : `cd ${d.remoteDir}/ros_drivers/ros1_drone_ws && catkin_make`;
+      appendTerm(`$ ${buildCmd}`, 'cmd');
+      await delay(360);
+      appendTerm(`Finished building drone_interfaces drone_bringup drone_px4_node`, 'ok');
+    }
+    if (checkAbort()) return;
+
+    // Step 4: verify & optional start
+    setProg(4, 94, '校验模块导入与哈希摘要…');
+    appendTerm(`$ python -c "import swarm_agent, swarm_sdk; print('IMPORT_OK')"`, 'cmd');
+    await delay(180);
+    appendTerm(`IMPORT_OK`, 'ok');
+    if ($('#depOptStart').checked) {
+      appendTerm(`$ nohup python -m swarm_agent --config configs/agent.yaml > /tmp/swarm_agent.log 2>&1 &`, 'cmd');
+      d.agentProcRunning = true;
+      await delay(200);
+      appendTerm(`[pid 4812] swarm_agent started → connecting ${d.groundWs}`, 'ok');
+    }
+    setProg(5, 100, `部署完成 · 目标 ${d.agentId} (${d.user}@${d.host})`, '完成');
+    appendTerm(`✓ 机载端推送与部署完成，可在「组网」或地图页查看 ${d.agentId} 状态。`, 'ok');
+    pushEvent('DEPLOY_SUCCEEDED', 'INFO', d.agentId, `已通过 SSH/rsync 推送至 ${d.user}@${d.host}:${d.remoteDir}`);
+    if (state.agents[d.agentId] && $('#depOptStart').checked) {
+      state.agents[d.agentId].agent_online = true;
+      state.agents[d.agentId].device_connected = true;
+      state.agents[d.agentId].telemetry_freshness = 'FRESH';
+    }
+    toast(`推送部署完成：${d.agentId} → ${d.host}`);
+  } finally {
+    clearInterval(tickTimer);
+    d.pushing = false;
+    d.abortRequested = false;
+    renderDeployView();
+    renderHeader();
+  }
+}
+function runRemoteCmd(raw) {
+  depSyncFromInputs();
+  const cmd = raw.trim();
+  if (!cmd) return;
+  const d = state.deploy;
+  appendTerm(`$ ${cmd}`, 'cmd');
+  if (!d.connected) {
+    appendTerm('未连接 SSH，请先点击「连接并探测机载环境」', 'warn');
+    return;
+  }
+  if (cmd === 'help') {
+    appendTerm('可用示例命令: hostname -I | id -nG | ls ~/swarmos | ps aux | grep swarm | ls -l /dev/ttyACM* /run/swarm | rostopic echo -n 1 /drone/state | clear', 'dim');
+  } else if (cmd === 'clear') {
+    d.logs = []; renderDeployTerm();
+  } else if (/hostname\s+-I/.test(cmd)) {
+    appendTerm(`${d.host} 172.17.0.1`);
+  } else if (/id\s+-nG/.test(cmd)) {
+    appendTerm(`${d.user} sudo adm dialout video`);
+  } else if (/ttyACM|run\/swarm/.test(cmd)) {
+    appendTerm(`crw-rw---- 1 root dialout 166, 0 Dec 29 10:08 /dev/ttyACM0\nsrwx------ 1 ${d.user} ${d.user} 0 Dec 29 10:09 /run/swarm/px4_bridge_dev-px4-01.sock`);
+  } else if (/conda|ROS_VERSION/.test(cmd)) {
+    const rv = d.rosRoute === 'humble' ? '2' : d.rosRoute === 'noetic' ? '1' : '';
+    appendTerm(`swarmos                  /home/${d.user}/miniconda3/envs/swarmos\nROS_VERSION=${rv || '(none)'}`);
+  } else if (/start\.sh/.test(cmd)) {
+    d.bridgeProcRunning = true;
+    appendTerm(`[bridge] started ${d.rosRoute} bridge on /run/swarm/px4_bridge_dev-px4-01.sock`, 'ok');
+  } else if (/swarm_agent/.test(cmd) && !/pkill|ps/.test(cmd)) {
+    d.agentProcRunning = true;
+    appendTerm(`[pid 4812] swarm_agent running (agent_id=${d.agentId}, ground_url=${d.groundWs})`, 'ok');
+  } else if (/pkill/.test(cmd)) {
+    d.agentProcRunning = false;
+    appendTerm('stopped swarm_agent process', 'warn');
+  } else if (/drone\/state/.test(cmd)) {
+    appendTerm(`connected: true\narmed: false\nin_air: false\nmode: "HOLD"\nfailsafe_known: false\nrel_alt_m: 0.0`, 'ok');
+  } else if (/ps\s/.test(cmd)) {
+    const lines = [];
+    if (d.bridgeProcRunning) lines.push(`${d.user}  4720  1.4  ros_drivers.bridges.${d.rosRoute==='humble'?'ros2':'ros1'}_bridge`);
+    if (d.agentProcRunning) lines.push(`${d.user}  4812  0.9  python -m swarm_agent --config configs/agent.yaml`);
+    appendTerm(lines.length ? lines.join('\n') : '(no swarm processes running)', lines.length ? '' : 'dim');
+  } else if (/^ls\b/.test(cmd)) {
+    appendTerm('algo_packages  apps  configs  environment.yml  packages  ros_drivers');
+  } else {
+    appendTerm(`[mock ${d.user}@${d.host}] exit 0`);
+  }
+}
+
+// ---------- Armed LAND button helper ----------
+function bindArmedLand(btn, onConfirm, label = 'LAND') {
+  let armedUntil = 0, timer = null;
+  btn.textContent = label;
+  btn.onclick = () => {
+    if (Date.now() < armedUntil) {
+      clearInterval(timer); armedUntil = 0; btn.textContent = label; onConfirm();
+      return;
+    }
+    armedUntil = Date.now() + 3000;
+    const tick = () => {
+      const left = Math.ceil((armedUntil - Date.now()) / 1000);
+      if (left <= 0) { clearInterval(timer); armedUntil = 0; btn.textContent = label; }
+      else btn.textContent = `再点降落 ${left}s`;
+    };
+    tick(); timer = setInterval(tick, 120);
+  };
+}
+
+// ---------- Light Live Text Updates (8 Hz) ----------
+function renderLiveText() {
+  const a = state.selected ? state.agents[state.selected] : null;
+  if (a && !$('#inspector').classList.contains('hidden')) {
+    const p = a.telemetry?.enu_pose;
+    const alt = $('#inspAlt'), rtt = $('#inspRtt'), xy = $('#inspXY'), seq = $('#inspSeq');
+    if (alt) alt.textContent = fmt(a.telemetry?.rel_alt_m);
+    if (rtt) rtt.textContent = fmt(a.rtt_ms);
+    if (xy) xy.textContent = `${fmt(p?.x_e_m)}, ${fmt(p?.y_n_m)}`;
+    if (seq) seq.textContent = String(a.telemetry?.sample_seq ?? '—');
+  }
+  const run = state.currentMainRun;
+  if (run && state.drawer === 'mission' && state.missionBoard) {
+    Object.entries(run.instances).forEach(([h, inst]) => {
+      const el = $(`#instMsg-${h}`);
+      if (el) el.textContent = inst.message || '';
+    });
+  }
+  // 仅原地更新数字与状态文本，禁止 8 Hz 重建底部按钮 DOM 导致点击失效
+  Object.values(state.agents).forEach((agent) => {
+    const dockAlt = $(`#dockAlt-${agent.agent_id}`);
+    const dockPhr = $(`#dockPhr-${agent.agent_id}`);
+    if (dockAlt) dockAlt.textContent = `${fmt(agent.telemetry?.rel_alt_m)}m`;
+    if (dockPhr) dockPhr.textContent = phrase(agent);
+  });
+}
+
+function renderPanelsOnly() {
+  renderHeader(); renderRail(); renderLeftDrawer(); renderInspector();
+  if (!state.aiOpen) renderAiPopover();
+}
+function renderAll() {
+  $('#app').dataset.theme = state.theme;
+  $('#app').classList.toggle('focus-mode', state.focus);
+  $('nav.rail').classList.toggle('hidden', state.focus);
+  $('#mode3dBtn').setAttribute('aria-pressed', String(state.mode === '3d'));
+  $('#mode2dBtn').setAttribute('aria-pressed', String(state.mode === '2d'));
+  renderHeader();
+  renderRail();
+  renderLeftDrawer();
+  renderInspector();
+  renderFleetDock();
+  renderAiPopover();
+}
+
+// ---------- Event Wiring ----------
+$('#connBtn').onclick = () => $('#connPop').classList.toggle('hidden');
+$('#connClose').onclick = () => $('#connPop').classList.add('hidden');
+$('#connPop').onsubmit = (e) => {
+  e.preventDefault();
+  state.groundUrl = $('#groundUrlInput').value.trim();
+  state.operatorToken = $('#operatorTokenInput').value;
+  $('#connPop').classList.add('hidden');
+  toast('已保存 Ground 连接参数（离线原型仅本地生效）');
+};
+$('#taskPill').onclick = () => { state.drawer = 'mission'; state.missionBoard = !!state.currentMainRun; renderAll(); };
+$('#themeBtn').onclick = () => { state.theme = state.theme === 'dark' ? 'light' : 'dark'; renderAll(); };
+$('#resumeAllBtn').onclick = () => Object.values(state.agents).filter((a) => a.control_state === 'HOLDING' && eligible(a)).forEach((a) => resumeAgent(a.agent_id));
+$('#holdAllBtn').onclick = () => triggerEmergency(Object.values(state.agents).filter((a) => a.agent_online).map((a) => a.agent_id), 'hold', 'DEVICE');
+bindArmedLand($('#landAllBtn'), () => triggerEmergency(Object.values(state.agents).filter((a) => a.agent_online).map((a) => a.agent_id), 'land', 'DEVICE'), 'LAND');
+$('#alarmAckBtn').onclick = () => { state.warnings = []; renderAll(); };
+
+$$('nav.rail button[data-panel]').forEach((btn) => btn.onclick = () => {
+  const p = btn.dataset.panel;
+  state.focus = false;
+  state.drawer = state.drawer === p ? null : p;
+  if (p === 'mission') state.missionBoard = isRunning(state.currentMainRun);
+  renderAll();
+});
+$('#railAddBtn').onclick = () => openDeviceModal(null);
+$('#drawerCloseBtn').onclick = () => { state.drawer = null; renderAll(); };
+$('#inspCloseBtn').onclick = () => { state.selected = null; state.follow = null; renderAll(); };
+
+$('#mode3dBtn').onclick = () => { state.mode = '3d'; renderAll(); };
+$('#mode2dBtn').onclick = () => { state.mode = '2d'; renderAll(); };
+$('#dockModeBtn').onclick = () => { state.mode = state.mode === '3d' ? '2d' : '3d'; renderAll(); };
+$('#compassBtn').onclick = () => { cam.yaw = 0; cam.pitch = 0.78; };
+$('#resetViewBtn').onclick = $('#dockFitBtn').onclick = () => {
+  state.follow = null;
+  cam.cx = 1.5; cam.cy = 1.5; cam.zoom = 15.5; cam.yaw = 0; cam.pitch = 0.78;
+};
+$('#samplePolyBtn').onclick = () => { state.missionPoly = clone(SAMPLE_POLY); state.previewOverlay = null; toast('已载入 24×12m 示例巡检区'); renderAll(); };
+$('#dockDrawBtn').onclick = () => beginDrawing('mission');
+$('#dockFocusBtn').onclick = () => { state.focus = !state.focus; renderAll(); };
+$('#drawUndoBtn').onclick = () => { if (state.drawing?.points.length) { state.drawing.points.pop(); $('#drawText').textContent = `已撤销，当前 ${state.drawing.points.length} 个顶点`; } };
+$('#drawDoneBtn').onclick = finishDrawing;
+$('#drawCancelBtn').onclick = cancelDrawing;
+
+// AI events
+$('#aiInput').onfocus = () => { state.aiOpen = true; renderAiPopover(); };
+$('#aiInput').onclick = () => { if (!state.aiOpen) { state.aiOpen = true; renderAiPopover(); } };
+$('#aiForm').onclick = (e) => {
+  if (!e.target.closest('button') && !state.aiOpen) {
+    state.aiOpen = true; renderAiPopover(); $('#aiInput').focus();
+  }
+};
+$('#aiForm').onsubmit = (e) => {
+  e.preventDefault();
+  const txt = $('#aiInput').value.trim();
+  if (!txt) { state.aiOpen = !state.aiOpen; renderAiPopover(); return; }
+  $('#aiInput').value = '';
+  parseNaturalLanguage(txt);
+};
+$('#aiCollapseBtn').onclick = () => { state.aiOpen = false; renderAiPopover(); };
+$('#aiOpenHistoryBtn').onclick = $('#aiHistToggleBtn').onclick = () => {
+  state.drawer = state.drawer === 'ai-history' ? null : 'ai-history';
+  state.aiOpen = true; renderAll();
+};
+$('#aiNewChatBtn').onclick = createNewAiSession;
+
+// Network events
+$('#netFilters').querySelectorAll('button').forEach((b) => b.onclick = () => {
+  state.netFilter = b.dataset.filter;
+  $('#netFilters').querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+  renderNetwork();
+});
+$('#netBackBtn').onclick = () => { state.drawer = null; renderAll(); };
+$('#netAddBtn').onclick = () => openDeviceModal(null);
+
+// Deploy workspace events
+$('#depBackBtn').onclick = () => { state.drawer = null; renderAll(); };
+$('#depTargetPreset').onchange = (e) => selectDeployPreset(e.target.value);
+$('#depAuthSeg').querySelectorAll('button').forEach((b) => b.onclick = () => {
+  depSyncFromInputs();
+  state.deploy.authMode = b.dataset.auth;
+  renderDeployView();
+});
+$('#depModeSeg').querySelectorAll('button').forEach((b) => b.onclick = () => {
+  depSyncFromInputs();
+  state.deploy.mode = b.dataset.dmode;
+  renderDeployView();
+});
+$('#depPingBtn').onclick = runDepPing;
+$('#depConnectBtn').onclick = runDepSshConnect;
+$('#depDisconnectBtn').onclick = () => {
+  state.deploy.connected = false;
+  state.deploy.agentProcRunning = false;
+  state.deploy.bridgeProcRunning = false;
+  appendTerm('Connection to ' + state.deploy.host + ' closed.', 'dim');
+  renderDeployView();
+};
+$('#depPushBtn').onclick = runDepPush;
+$('#depAbortBtn').onclick = () => { state.deploy.abortRequested = true; };
+$('#depClearTermBtn').onclick = () => { state.deploy.logs = []; renderDeployTerm(); };
+$('#depCopyCmdBtn').onclick = async () => {
+  const txt = buildDeployScript();
+  try { await navigator.clipboard.writeText(txt); toast('已复制实际 ssh / rsync 部署脚本'); }
+  catch { appendTerm(txt, 'dim'); toast('剪贴板不可用，已输出到终端窗口'); }
+};
+$('#depTermForm').onsubmit = (e) => {
+  e.preventDefault();
+  const cmd = $('#depTermInput').value;
+  $('#depTermInput').value = '';
+  runRemoteCmd(cmd);
+};
+$('#depQuickCmds').querySelectorAll('[data-qcmd]').forEach((b) => b.onclick = () => {
+  const d = state.deploy;
+  const cmds = {
+    probe: 'id -nG && conda env list && echo ROS_VERSION',
+    serial: 'ls -l /dev/ttyACM* /run/swarm',
+    bridge: `bash ros_drivers/bridges/start.sh /run/swarm/px4_bridge_dev-px4-01.sock sitl.yaml`,
+    start_agent: 'conda activate swarmos && python -m swarm_agent --config configs/agent.yaml',
+    ros_state: d.rosRoute === 'humble' ? 'ros2 topic echo /drone/state --once' : 'rostopic echo -n 1 /drone/state',
+    stop_agent: 'pkill -f swarm_agent',
+  };
+  runRemoteCmd(cmds[b.dataset.qcmd]);
+});
+$('#topoExpandBtn').onclick = () => {
+  state.netFull = !state.netFull;
+  $('#topoExpandBtn').textContent = state.netFull ? '恢复分屏' : '全屏网图';
+  renderNetwork();
+};
+$('#topoAutoBtn').onclick = () => {
+  state.topoManual = {};
+  safeSet('swarmos_v5_topo_manual', '{}');
+  state.topoCam = null;
+  drawTopology();
+  toast('已恢复自动排布');
+};
+$('#topoFitBtn').onclick = () => { state.topoCam = null; drawTopology(); };
+$('#topoP2pBtn').onclick = () => {
+  state.topoP2p = !state.topoP2p;
+  $('#topoP2pBtn').setAttribute('aria-pressed', String(state.topoP2p));
+  drawTopology();
+};
+$('#topoZoomOutBtn').onclick = () => topoZoomBy(1 / 1.2);
+$('#topoZoomInBtn').onclick = () => topoZoomBy(1.2);
+let splitDrag = false;
+$('#netSplitter').addEventListener('pointerdown', (e) => {
+  splitDrag = true;
+  try { e.currentTarget.setPointerCapture(e.pointerId); } catch {}
+});
+window.addEventListener('pointermove', (e) => {
+  if (!splitDrag) return;
+  const r = $('#networkView').getBoundingClientRect();
+  state.netSplit = Math.max(22, Math.min(72, ((e.clientY - r.top) / r.height) * 100));
+  $('#networkView').style.gridTemplateRows = `${state.netSplit}% 12px minmax(0,1fr)`;
+  drawTopology();
+});
+window.addEventListener('pointerup', () => { splitDrag = false; });
+
+// Device modal events
+$('#devModalClose').onclick = $('#devModalCancel').onclick = closeDeviceModal;
+['devAgentId', 'devDeviceId', 'devType', 'devSource', 'devToken'].forEach((id) => $('#' + id).oninput = updateYamlPreview);
+$('#devYamlMode').querySelectorAll('button').forEach((b) => b.onclick = () => {
+  yamlMode = b.dataset.yaml;
+  $('#devYamlMode').querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+  updateYamlPreview();
+});
+$('#devGenToken').onclick = () => { $('#devToken').value = genToken(); updateYamlPreview(); };
+$('#devCopyYaml').onclick = async () => {
+  try { await navigator.clipboard.writeText($('#devYamlPre').textContent); $('#devModalStatus').textContent = '已复制到剪贴板'; }
+  catch { $('#devModalStatus').textContent = '请手动选中复制'; }
+};
+$('#deviceModal').onsubmit = (e) => {
+  e.preventDefault();
+  const id = $('#devAgentId').value.trim();
+  if (!/^agt-[a-z0-9_-]{2,24}$/.test(id)) { toast('agent_id 格式需为 agt- 后接 2–24 位小写字母/数字/_/-'); return; }
+  if (!editingAgent && state.agents[id]) { toast('409 · DEVICE_EXISTS：该 agent_id 已登记'); return; }
+  if (!editingAgent && !$('#devToken').value.trim()) { toast('新增设备必须填写 device_token'); return; }
+  const did = $('#devDeviceId').value.trim() || ('dev-' + id.replace(/^agt-/, ''));
+  if (editingAgent) {
+    editingAgent.device_id = did;
+    editingAgent.device_type = $('#devType').value;
+    editingAgent.source_type = $('#devSource').value;
+    if ($('#devToken').value.trim()) {
+      editingAgent.agent_online = false; editingAgent.device_connected = false; editingAgent.telemetry_freshness = 'STALE';
+      pushEvent('TOKEN_ROTATED', 'WARN', id, 'Token 已轮换并断开旧连接');
+    }
+    toast(`已更新 ${id}`);
+  } else {
+    state.agents[id] = {
+      agent_id: id, device_id: did, device_type: $('#devType').value, source_type: $('#devSource').value,
+      adapter_type: yamlMode === 'px4' ? 'px4_bridge' : 'sim',
+      agent_online: false, device_connected: false, telemetry_freshness: 'STALE',
+      control_state: 'IDLE', context_epoch: 1, reconciling: false, conflict: false, rtt_ms: null,
+      effective_capabilities: ['control.basic', 'telemetry.pose'], installed_packages: [],
+      telemetry: { session_id: 'pending', sample_seq: 0, rel_alt_m: 0, z_up_m: null, battery_percent: null, armed: false, in_air: false, flight_mode: 'IDLE', rc_override: false, enu_pose: null, enu_vel: {}, flight_health: { flight_phase: null, landed: null, offboard: null, armable: null, local_position_ok: null, global_position_ok: null, home_position_ok: null, failsafe: null } },
+      tracks: [],
+    };
+    pushEvent('DEVICE_REGISTERED', 'INFO', id, `已登记新设备 ${did} (${$('#devSource').value})`);
+    toast(`201 · 已登记 ${id}，待机载端接入`);
+  }
+  closeDeviceModal();
+  renderAll();
+};
+
+// Keyboard shortcuts
+window.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    if (state.drawer === 'network' || state.drawer === 'deploy') { state.drawer = null; renderAll(); }
+    state.aiOpen = true;
+    renderAiPopover();
+    $('#aiInput').focus();
+    return;
+  }
+  if (e.key === 'Escape') {
+    if (!$('#deviceModalShade').classList.contains('hidden')) closeDeviceModal();
+    else if (state.drawing) cancelDrawing();
+    else if (state.aiOpen) { state.aiOpen = false; renderAiPopover(); }
+    else if (state.drawer) { state.drawer = null; renderAll(); }
+    else if (state.selected) { state.selected = null; renderAll(); }
+    return;
+  }
+  if (e.target.matches('input,textarea,select') || e.metaKey || e.ctrlKey) return;
+  const map = { '1':'mission', '2':'services', '3':'events', '4':'network', '5':'deploy', '6':'ai-history' };
+  if (map[e.key]) { state.drawer = state.drawer === map[e.key] ? null : map[e.key]; renderAll(); }
+  else if (e.key.toLowerCase() === 'f') { $('#resetViewBtn').click(); }
+  else if (e.key.toLowerCase() === 'n') { $('#compassBtn').click(); }
+});
+
+// Boot
+renderAll();
+requestAnimationFrame(drawMap);
+})();
+</script>
+</body>
+</html>

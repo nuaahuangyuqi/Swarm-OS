@@ -1,9 +1,11 @@
+import {mapColors} from './scene';
 export const DRONE_HEADING_MARKER_PX = 24;
 
 const markers = new Map<string, HTMLCanvasElement>();
 
-export function droneHeadingMarker(online: boolean, selected: boolean): HTMLCanvasElement {
-  const color = selected ? '#e6fbff' : online ? '#58e9ff' : '#8393a1';
+export function droneHeadingMarker(online: boolean, selected: boolean, theme: keyof typeof mapColors = 'dark'): HTMLCanvasElement {
+  const colors = mapColors[theme];
+  const color = selected ? colors.accent : online ? colors.cyan : colors.coordinate;
   const cached = markers.get(color);
   if (cached) return cached;
 
@@ -18,7 +20,7 @@ export function droneHeadingMarker(online: boolean, selected: boolean): HTMLCanv
   ctx.lineTo(12, 16);
   ctx.lineTo(2, 20);
   ctx.closePath();
-  ctx.strokeStyle = '#152334';
+  ctx.strokeStyle = colors.plate;
   ctx.lineWidth = 2;
   ctx.lineJoin = 'round';
   ctx.fillStyle = color;

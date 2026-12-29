@@ -102,7 +102,8 @@ footer button,.maptools button {background:transparent}
 .maptools {right:16px;top:64px;display:flex;align-items:center;padding:5px;font-size:12px}
 .scale {position:absolute;left:68px;bottom:45px;border-bottom:2px solid var(--muted);text-align:center;font-size:11px;color:var(--muted);pointer-events:none}
 .drawing {top:66px;padding:7px 12px}
-.toast {bottom:94px;white-space:normal;overflow-wrap:anywhere;z-index:9}
+.toast {top:60px;max-height:20vh;overflow:auto;white-space:normal;overflow-wrap:anywhere;z-index:9}
+.alarm~.toast {top:102px}
 .menu {width:174px}
 .veil {position:absolute;inset:48px 0 0;background:#04081360;z-index:5}
 .commands {width:min(430px,92vw);left:50%;top:12%;transform:translateX(-50%);max-height:75vh;overflow:auto}
@@ -111,6 +112,7 @@ footer button,.maptools button {background:transparent}
   header .muted,.scale {display:none}
 }
 @media(max-width:760px) {
+  .alarm~.toast {top:146px}
   .brand {font-size:0;margin:0}
   header {padding:0 4px;gap:3px}
   header button,footer button {padding:6px}
@@ -119,4 +121,36 @@ footer button,.maptools button {background:transparent}
   aside {bottom:120px}
   .settings {left:10px}
   .task {display:none}
+}
+
+.bad {color:var(--red)}
+.health {display:grid;grid-template-columns:repeat(2,1fr);gap:5px}
+.health>div {padding:5px 10px;background:var(--fill);border-radius:8px}
+.health small {margin:0;font-size:11px}
+summary {cursor:pointer;padding:4px 0}
+.assistant {bottom:92px;left:calc(50% + 26px);transform:translateX(-50%);width:min(420px,80vw);padding:7px 12px;border-radius:24px;z-index:1}
+.assistant form b {color:var(--accent);font-size:19px}
+.assistant form input {margin:0;background:none;outline:none}
+.assistant form button {border-radius:20px}
+.assistant:has(.dialogue) {padding:14px;z-index:3}
+.dialogue {max-height:34vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;margin:12px 0;border-block:1px solid var(--line);padding:10px 0}
+.dialogue p:nth-child(odd) {background:var(--fill);padding:8px 12px;border-radius:12px}
+main:has(.left) .assistant {left:calc(50% + 208px);width:min(420px,100vw - 450px)}
+main:has(.right) .assistant {left:calc(50% - 156px);width:min(420px,100vw - 450px)}
+main:has(.left):has(.right) .assistant {left:calc(50% + 26px);width:min(420px,100vw - 820px)}
+.deploy {position:absolute;inset:48px 0 0 52px;display:flex;flex-direction:column;background:var(--bg);z-index:3}
+.deploy .net-bar button {margin-left:auto}
+.alarm~.deploy {top:94px}
+.deploy-body {display:grid;grid-template-columns:minmax(300px,30%) 1fr;min-height:0;flex:1}
+.deploy-body>div {padding:16px 24px;overflow:auto}
+.deploy-body>div:first-child {background:var(--sidebar);border-right:1px solid var(--line)}
+.deploy .device-fields {margin-top:12px}
+.deploy pre {background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.7 ui-monospace,monospace}
+@media(max-width:1050px) {
+  main:has(.left):has(.right) .assistant {display:none}
+}
+@media(max-width:760px) {
+  main .assistant,main:has(.left) .assistant,main:has(.right) .assistant {bottom:122px;width:calc(100vw - 90px);left:calc(50% + 26px)}
+  aside {bottom:184px}
+  .deploy-body {display:block;overflow:auto}
 }

@@ -8,7 +8,15 @@ import './network.css'
 const issue = (a: Agent) =>
   !a.agent_online || !a.device_connected || a.conflict || a.reconciling || a.telemetry_freshness !== 'FRESH'
 
-export default function NetworkWorkspace({ g, back }: { g: Ground; back: (id?: string) => void }) {
+export default function NetworkWorkspace({
+  g,
+  back,
+  deploy,
+}: {
+  g: Ground
+  deploy: (id: string) => void
+  back: (id?: string) => void
+}) {
   const root = useRef<HTMLDivElement>(null)
   const [split, setSplit] = useState(40)
   const [full, setFull] = useState(false)
@@ -44,9 +52,7 @@ export default function NetworkWorkspace({ g, back }: { g: Ground; back: (id?: s
                 </button>
               ))}
             </div>
-            <button onClick={() => back()}>
-              ← 返回 3D 地图
-            </button>
+            <button onClick={() => back()}>← 返回 3D 地图</button>
             <button className="primary" disabled={!g.ready} onClick={() => edit(null)}>
               ＋ 接入新设备
             </button>
@@ -81,14 +87,14 @@ export default function NetworkWorkspace({ g, back }: { g: Ground; back: (id?: s
                       </td>
                       <td>
                         {a.adapter_type || '—'} / {a.source_type || '—'}
-                        <small title={a.endpoint ?? ''}>{a.endpoint}</small>
+                        <small>{a.device_type || '—'}</small>
                       </td>
                       <td className="statuses">
                         <span className={a.agent_online ? 'good' : 'muted'}>
                           ● {a.agent_online ? '在线' : '离线'}
                         </span>
                         <span className={!a.agent_online ? 'muted' : a.device_connected ? 'good' : 'bad'}>
-                          {!a.agent_online ? '未知' : a.device_connected ? '已连接' : '断连 E29'}
+                          {!a.agent_online ? '未知' : a.device_connected ? '已连接' : '断连'}
                         </span>
                         {a.conflict && <span className="bad">身份冲突</span>}
                         {a.reconciling && <span className="amber">清理中</span>}
@@ -104,11 +110,14 @@ export default function NetworkWorkspace({ g, back }: { g: Ground; back: (id?: s
                         ))}
                       </td>
                       <td onClick={(e) => e.stopPropagation()}>
+                        <button onClick={() => deploy(id)}>推送</button>
                         <button onClick={() => edit(a)}>配置</button>
                         <button disabled={!a.agent_online} onClick={() => disconnect(id)}>
                           断开
                         </button>
-                        {a.conflict && <button onClick={() => g.perform(g.api.clear(id), id)}>解除冲突</button>}
+                        {a.conflict && (
+                          <button onClick={() => g.perform(g.api.clear(id), id)}>解除冲突</button>
+                        )}
                         <button className="bad" disabled={!g.ready} onClick={() => remove(id)}>
                           移除
                         </button>

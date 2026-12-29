@@ -147,6 +147,14 @@ def test_rest_and_ws():
             assert error.value.code == 401
             packages = await e.api("packages")
             assert len(packages["ground_packages"]) >= 5
+            patrol = next(p for p in packages["package_catalog"] if p["package_id"] == "pkg.patrol.dual_area")
+            summary = next(p for p in packages["ground_packages"] if p["package_id"] == "pkg.patrol.dual_area")
+            for key in ("version", "kind", "manifest_hash", "component_hashes", "components", "provided_capabilities"):
+                assert patrol[key] == summary[key]
+            assert patrol["name"] == "patrol_dual_area"
+            assert patrol["decision_mode"] == "hybrid" and patrol["spatial_type"] == "polygon"
+            assert patrol["default_params"] == {"lane_spacing_m": 5.0, "alt_rel_m": 3.0}
+            assert "vision.target_detect" in patrol["required_capabilities"]
             for group in [packages["ground_packages"], *packages["agent_packages"].values()]:
                 for item in group:
                     InstalledPackageSummary.model_validate(item)
@@ -180,6 +188,10 @@ def test_rest_and_ws():
                         batch = json.loads(await ws.recv())
                         assert batch["type"] == "ui.telemetry_batch"
                         assert batch["data"][A]["flight_health"] == state["agents"][A]["telemetry"]["flight_health"]
+                        sample = state["agents"][A]["telemetry"]
+                        for key in ("enu_pose", "battery_percent", "armed", "in_air", "rc_override", "session_id"):
+                            assert batch["data"][A][key] == sample[key]
+                        assert batch["data"][A]["sample_seq"] >= sample["sample_seq"]
                         start = time.monotonic()
                         for _ in range(4):
                             assert json.loads(await ws.recv())["type"] == "ui.telemetry_batch"

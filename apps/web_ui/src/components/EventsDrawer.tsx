@@ -1,36 +1,45 @@
 import { useState } from 'react'
-import type { LogEvent } from '../api/client'
+import { eventAgent, type LogEvent } from '../api/client'
 
-export default function EventsDrawer({ events }: { events: LogEvent[] }) {
-  const [only, setOnly] = useState(false)
+export default function EventsDrawer({
+  events,
+  select,
+  ids,
+}: {
+  events: LogEvent[]
+  select: (id: string) => void
+  ids: string[]
+}) {
+  const [level, setLevel] = useState('全部')
   return (
     <>
-      <div className="row">
-        <button aria-pressed={!only} onClick={() => setOnly(false)}>
-          全部
-        </button>
-        <button aria-pressed={only} onClick={() => setOnly(true)}>
-          仅告警
-        </button>
+      <div className="row spread">
+        <select aria-label="事件级别" value={level} onChange={(e) => setLevel(e.target.value)}>
+          {['全部', 'INFO', 'WARN', 'ERROR', 'CRITICAL'].map((l) => (
+            <option key={l}>{l}</option>
+          ))}
+        </select>
+        <small>{events.length} / 500</small>
       </div>
       {events
-        .slice()
+        .slice(-500)
         .reverse()
-        .map((e, i) => {
-          const alert = /WARN|ERROR|CRITICAL|TIMEOUT_UNKNOWN/.test(JSON.stringify(e))
-          if (only && !alert) return null
+        .filter((e) => level === '全部' || level === e.severity)
+        .map((e) => {
+          const id = eventAgent(e)
           return (
-            <article key={i} className={alert ? 'amber' : ''}>
+            <article key={e.event_id}>
               <small>
-                {new Date(e.timestamp_ms).toLocaleTimeString()} · {e.source || e.agent_id || 'Ground'}
+                {new Date(e.timestamp_ms).toLocaleTimeString()} ·{' '}
+                {ids.includes(id) ? <button onClick={() => select(id)}>{id}</button> : e.source}
               </small>
-              <b>
-                {e.severity} {e.code}
-              </b>{' '}
-              {e.status} {e.package_id}
-              <div>
-                {e.title} {e.message} {e.detail != null && JSON.stringify(e.detail)}
-              </div>
+              <b className={e.severity === 'INFO' ? '' : e.severity === 'WARN' ? 'amber' : 'bad'}>
+                {e.severity} · {e.code}
+              </b>
+              <p>{e.title}</p>
+              {e.detail != null && (
+                <code>{typeof e.detail === 'string' ? e.detail : JSON.stringify(e.detail)}</code>
+              )}
             </article>
           )
         })}

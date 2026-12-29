@@ -20,6 +20,19 @@ export default function AgentInspector({
   const id = a.agent_id,
     t = a.telemetry,
     p = t?.enu_pose
+  const h = t?.flight_health
+  const health = {
+    flight_phase: h?.flight_phase,
+    armed: t?.armed,
+    in_air: t?.in_air,
+    landed: h?.landed,
+    offboard: h?.offboard,
+    armable: h?.armable,
+    local_position_ok: h?.local_position_ok,
+    global_position_ok: h?.global_position_ok,
+    home_position_ok: h?.home_position_ok,
+    failsafe: h?.failsafe,
+  }
   const blocked =
     !a.agent_online || a.conflict || (scope === 'TASK' && (!running(g.run) || !g.run?.participants[id]))
   return (
@@ -31,6 +44,13 @@ export default function AgentInspector({
         <button aria-pressed={following} onClick={follow}>
           ◎ 视角跟随
         </button>
+      </div>
+      <div className="row">
+        <b className={a.source_type === 'real' ? 'badge amber' : 'badge'}>
+          {a.source_type?.toUpperCase() ?? '未知'}
+        </b>
+        <span className="badge">{a.device_type ?? '未知'}</span>
+        {t?.flight_mode}
       </div>
       <div className="metrics">
         <div>
@@ -53,12 +73,39 @@ export default function AgentInspector({
         context_epoch {a.context_epoch}　·　遥测 {a.telemetry_freshness}
       </small>
       <section>
+        <h3>FlightHealth · 飞行状态</h3>
+        <div className="health">
+          {Object.entries(health).map(([key, value]) => (
+            <div key={key}>
+              <small>{key}</small>
+              {value == null || value === '' ? (
+                <span className="amber">? 未知</span>
+              ) : key === 'failsafe' ? (
+                <b className={value ? 'bad' : 'good'}>{value ? '触发' : '正常'}</b>
+              ) : typeof value === 'boolean' ? (
+                value ? (
+                  '是'
+                ) : (
+                  '否'
+                )
+              ) : (
+                value
+              )}
+            </div>
+          ))}
+        </div>
+        {a.source_type === 'real' && h?.failsafe == null && (
+          <p className="bad">真机 failsafe 未知，请飞手持续遥控监护，随时准备接管。</p>
+        )}
         <h3>物理安全检查</h3>
-        {[a.agent_online && a.device_connected, t?.rc_override === false, !a.reconciling].map((ok, i) => (
-          <p key={i} className={ok ? 'good' : 'amber'}>
-            {ok ? '✓' : '!'}　{['设备连接', '遥控器未接管', '非清理中'][i]}
-          </p>
-        ))}
+        {t?.rc_override == null && <p className="amber">遥控接管状态未知</p>}
+        {[a.agent_online && a.device_connected, t?.rc_override === false, !a.reconciling].map((ok, i) =>
+          i === 1 && t?.rc_override == null ? null : (
+            <p key={i} className={ok ? 'good' : 'amber'}>
+              {ok ? '✓' : '!'}　{['设备连接', '遥控器未接管', '非清理中'][i]}
+            </p>
+          ),
+        )}
         {a.conflict && <button onClick={() => g.perform(g.api.clear(id), id)}>解除冲突</button>}
       </section>
       <section>

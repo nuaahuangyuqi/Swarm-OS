@@ -1,11 +1,42 @@
 import type { MapSceneSnapshot, PointENU, MapOrigin } from './types'
 
+export const mapColors = {
+  dark: {
+    bg: '#0e1015',
+    grid: '#1e2433',
+    axis: '#334155',
+    coordinate: '#94a3b8',
+    plate: '#181c25',
+    border: 'rgba(148,163,184,0.35)',
+    text: '#f1f5f9',
+    accent: '#3b82f6',
+    cyan: '#22d3ee',
+    green: '#22c55e',
+    amber: '#f59e0b',
+  },
+  light: {
+    bg: '#f1f5f9',
+    grid: '#cbd5e1',
+    axis: '#64748b',
+    coordinate: '#475569',
+    plate: '#ffffff',
+    border: '#cbd5e1',
+    text: '#0f172a',
+    accent: '#2563eb',
+    cyan: '#0891b2',
+    green: '#16a34a',
+    amber: '#d97706',
+  },
+}
 export const DEFAULT_ORIGIN: MapOrigin = { lon: 118.789846, lat: 31.938635, alt_amsl: 0 }
 export const originOf = (scene?: MapSceneSnapshot) => scene?.origin ?? DEFAULT_ORIGIN
 export const DRONE_FOOTPRINT_M = 0.3
 export const ground = { grid: 0.03, footprint: 0.16 }
 export const siteGrid = () => ({ step: 2, left: -100, right: 100, bottom: -100, top: 100 })
-export const boundsPoints = (scene: MapSceneSnapshot) => scene.drones.map((d) => d.pose)
+export const boundsPoints = (scene: MapSceneSnapshot) => [
+  ...scene.drones.map((d) => d.pose),
+  ...scene.overlays.flatMap((o) => o.points),
+]
 
 type Shape = {
   key: string
@@ -26,18 +57,18 @@ export function sceneShapes(scene: MapSceneSnapshot) {
     shapes.push({
       key: 'link' + i,
       points: [from, to],
-      color: '#54adff',
+      color: mapColors[scene.theme].accent,
       dash: true,
     }),
   )
   for (const [id, points] of Object.entries(scene.tracks)) {
-    if (points.length > 1) shapes.push({ key: 'track-' + id, points, color: '#23cdc3' })
+    if (points.length > 1) shapes.push({ key: 'track-' + id, points, color: mapColors[scene.theme].cyan })
   }
   if (scene.draft.length)
     shapes.push({
       key: 'draft',
       points: scene.draft.map((p) => ({ ...p, z: 0.18 })),
-      color: scene.theme === 'dark' ? '#b3fbff' : '#056ba9',
+      color: mapColors[scene.theme].cyan,
       dash: true,
     })
   return shapes

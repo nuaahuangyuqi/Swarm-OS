@@ -1,3 +1,4 @@
+import { saveSetting } from './utils/storage'
 import { createRoot } from 'react-dom/client'
 import { useState } from 'react'
 import App from './App'
@@ -7,8 +8,8 @@ import './style.css'
 function Root() {
   const [session, setSession] = useState({ config: defaults, id: 0 })
   function connect(config: Config) {
-    localStorage.setItem('ground_url', config.url)
-    localStorage.setItem('operator_token', config.token)
+    saveSetting('ground_url', config.url)
+    saveSetting('operator_token', config.token)
     setSession({ config, id: session.id + 1 })
   }
   return <App key={session.id} config={session.config} connect={connect} />

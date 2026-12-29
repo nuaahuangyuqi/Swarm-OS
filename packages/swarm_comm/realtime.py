@@ -35,7 +35,11 @@ class RealtimeStateStore:
                                control_state=node.sync.control_state if node.sync else "IDLE",
                                rtt_ms=node.control.last_rtt_ms if node.online else None,
                                rel_alt_m=sample.get("rel_alt_m"), z_up_m=sample.get("z_up_m"),
-                               flight_mode=sample.get("flight_mode"), flight_health=sample.get("flight_health"))
+                               flight_mode=sample.get("flight_mode"), flight_health=sample.get("flight_health"),
+                               enu_pose=sample.get("enu_pose"), battery_percent=sample.get("battery_percent"),
+                               armed=sample.get("armed"), in_air=sample.get("in_air"),
+                               rc_override=sample.get("rc_override"), sample_seq=sample.get("sample_seq"),
+                               session_id=sample.get("session_id"))
         return batch
 
     def snapshot(self):

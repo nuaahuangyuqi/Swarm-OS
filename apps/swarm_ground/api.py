@@ -154,7 +154,7 @@ def mount(ground):
 
     @api.get("/packages")
     async def packages():
-        return dict(ground_packages=ground.registry.list(), agent_packages={
+        return dict(ground_packages=ground.registry.list(), package_catalog=ground.registry.catalog(), agent_packages={
             name: link.installed.get(name, []) for name, node in link.nodes.items() if node.online})
 
     @api.post("/runs/preflight")

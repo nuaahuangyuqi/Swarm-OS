@@ -43,6 +43,18 @@ class PackageRegistry:
         pkg = self.packages.get(item["package_id"])
         return bool(pkg and pkg.manifest.kind == "service" and pkg.matches(item))
 
+    def catalog(self):
+        entries = []
+        for summary in self.list():
+            manifest = self.packages[summary.package_id].manifest
+            required = {tag for role in summary.components
+                        for tag in getattr(manifest.components, role).required_capabilities}
+            entries.append(dict(**summary.model_dump(exclude={"is_builtin", "active_as_primitive"}),
+                                name=manifest.name, decision_mode=manifest.decision_mode,
+                                spatial_type=manifest.inputs.spatial_type, default_params=manifest.inputs.default_params,
+                                required_capabilities=sorted(required)))
+        return entries
+
     def list(self):
         summaries = []
         for pkg in self.packages.values():

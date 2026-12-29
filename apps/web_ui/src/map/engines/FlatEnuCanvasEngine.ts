@@ -1,6 +1,6 @@
 import { enuToLla } from '../../utils/geo';
 import { DRONE_HEADING_MARKER_PX, droneHeadingMarker } from '../droneHeadingMarker';
-import { boundsPoints, originOf, scaleInfo, sceneShapes, siteGrid } from '../scene';
+import { mapColors, boundsPoints, originOf, scaleInfo, sceneShapes, siteGrid } from '../scene';
 import type { IMapEngine, MapEngineCallbacks, MapSceneSnapshot, PointENU, EntitySelection } from '../types';
 
 const origin = { x: 0, y: 0, z: 0 };
@@ -183,7 +183,7 @@ export class FlatEnuCanvasEngine implements IMapEngine {
     if (!canvas || !ctx) return;
     const width = canvas.clientWidth, height = canvas.clientHeight;
     const light = scene?.theme === 'light';
-    ctx.fillStyle = light ? '#dce5f0' : '#0b1220';
+    ctx.fillStyle = mapColors[light ? 'light' : 'dark'].bg;
     ctx.fillRect(0, 0, width, height);
     if (this.grid) this.drawGrid(ctx, light);
     this.hits = [];
@@ -207,12 +207,12 @@ export class FlatEnuCanvasEngine implements IMapEngine {
       }
       ctx.stroke(path);
       ctx.setLineDash([]);
-      if (shape.key === 'draft') for (const point of mapped) this.dot(ctx, point, '#d3fbff', 4);
+      if (shape.key === 'draft') for (const point of mapped) this.dot(ctx, point, shape.color, 4);
       if (shape.label) this.paintLabel(ctx, mapped[0], shape.label, shape.color, false);
     }
     for (const drone of scene.drones) this.marker(ctx, drone.pose,
       drone.label,
-      drone.status === 'OFFLINE' ? '#8393a1' : '#58e9ff', { kind: 'drone', id: drone.drone_id }, drone.status !== 'OFFLINE');
+      mapColors[scene.theme].cyan, { kind: 'drone', id: drone.drone_id }, drone.status !== 'OFFLINE');
   }
   private buildGrid() {
     const bounds = siteGrid();
@@ -227,6 +227,7 @@ export class FlatEnuCanvasEngine implements IMapEngine {
     this.gridGeometry = { signature, bounds, lines, axes };
   }
   private drawGrid(ctx: CanvasRenderingContext2D, light: boolean) {
+    const colors = light ? mapColors.light : mapColors.dark;
     const { bounds, lines, axes } = this.gridGeometry!;
     const point = this.project(origin);
     // 缩放和平移只改变绘制变换，两个 Path2D 始终保留米制坐标。
@@ -234,13 +235,13 @@ export class FlatEnuCanvasEngine implements IMapEngine {
     ctx.translate(...point);
     ctx.scale(this.zoom, -this.zoom);
     ctx.lineWidth = 1 / this.zoom;
-    ctx.strokeStyle = light ? '#a6bbd3' : '#1b2e45';
+    ctx.strokeStyle = colors.grid;
     ctx.stroke(lines);
     ctx.lineWidth = 1.5 / this.zoom;
-    ctx.strokeStyle = light ? '#5e88ac' : '#3c7c95';
+    ctx.strokeStyle = colors.axis;
     ctx.stroke(axes);
     ctx.restore();
-    const color = light ? '#315b84' : '#77bdd1';
+    const color = colors.coordinate;
     this.dot(ctx, point, color, 3);
     this.paintLabel(ctx, point, '原点', color, false);
     this.paintLabel(ctx, this.project({ x: bounds.right, y: 0, z: 0 }), 'E', color, false);
@@ -261,19 +262,20 @@ export class FlatEnuCanvasEngine implements IMapEngine {
     ctx.save();
     ctx.translate(x, y);
     ctx.rotate(Math.PI / 2 - (point.yaw ?? 0));
-    ctx.drawImage(droneHeadingMarker(online, selected), -size / 2, -size / 2, size, size);
+    ctx.drawImage(droneHeadingMarker(online, selected, this.scene?.theme), -size / 2, -size / 2, size, size);
     ctx.restore();
-    if (label) this.paintLabel(ctx, pixel, label, color, true);
+    if (label) this.paintLabel(ctx, pixel, label, color, true, selected);
   }
-  private paintLabel(ctx: CanvasRenderingContext2D, [x, y]: [number, number], text: string, color: string, plate: boolean) {
+  private paintLabel(ctx: CanvasRenderingContext2D, [x, y]: [number, number], text: string, color: string, plate: boolean, selected = false) {
+    const colors = mapColors[this.scene?.theme ?? 'dark'];
     ctx.font = '600 11px ui-monospace, sans-serif';
     const w = ctx.measureText(text).width + 14;
     if (plate) {
-      const gradient = ctx.createLinearGradient(0, y - 37, 0, y - 16);
-      gradient.addColorStop(0, '#13629b'); gradient.addColorStop(1, '#067e88');
-      ctx.fillStyle = gradient; ctx.fillRect(x - w / 2, y - 37, w, 20);
+      ctx.fillStyle = colors.plate;
+      ctx.strokeStyle = selected ? colors.accent : colors.border;
+      ctx.beginPath(); ctx.roundRect(x-w/2,y-37,w,20,5); ctx.fill(); ctx.stroke();
     }
-    ctx.fillStyle = plate ? '#ecfaff' : color;
+    ctx.fillStyle = plate ? colors.text : color;
     ctx.textAlign = 'center';
     ctx.fillText(text, x, y - (plate ? 23 : 12));
     ctx.textAlign = 'start';

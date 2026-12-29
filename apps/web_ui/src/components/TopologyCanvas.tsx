@@ -1,3 +1,4 @@
+import { readSetting, saveSetting } from '../utils/storage'
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react'
 import { fmt, phrase, type Agent } from '../api/client'
 import type { Ground } from '../api/useGround'
@@ -16,13 +17,20 @@ type Props = {
   toggle: () => void
 }
 
-const adapterLabels: Record<string, string> = { sim: 'SIM', mavlink: 'PX4', tello: 'Tello', ros2: 'ROS2' }
+const adapterLabels: Record<string, string> = {
+  sim: 'SIM',
+  px4_bridge: 'PX4 Bridge',
+  mavlink: 'PX4',
+  tello: 'Tello',
+  ros2: 'ROS2',
+}
 
 function layout(agents: Agent[]): Positions {
   const positions: Positions = { ground: { x: 0, y: 0 } }
   const n = agents.length
   agents.forEach((a, i) => {
-    const angle = n === 1 ? Math.PI / 2 : n <= 4 ? 0.45 + (i * (Math.PI - 0.9)) / (n - 1) : (2 * Math.PI * i) / n
+    const angle =
+      n === 1 ? Math.PI / 2 : n <= 4 ? 0.45 + (i * (Math.PI - 0.9)) / (n - 1) : (2 * Math.PI * i) / n
     const radius = Math.max(165, n * 25)
     positions[a.agent_id] = { x: 1.6 * radius * Math.cos(angle), y: radius * Math.sin(angle) }
   })
@@ -47,7 +55,7 @@ function Details({ g, item }: { g: Ground; item: Item }) {
         {item.kind} · {item.kind === 'Device' ? a.device_id || '未上报' : item.id}
       </b>
       <small>
-        {a.agent_id} · {a.adapter_type || '—'} / {a.source_type || '—'}　{a.endpoint}
+        {a.agent_id} · {a.adapter_type || '—'} / {a.source_type || '—'}　{a.device_type}
       </small>
       <div>
         {phrase(a)} · {a.control_state} · epoch {a.context_epoch}
@@ -67,7 +75,13 @@ export default function TopologyCanvas({ g, target, edit, disconnect, back, full
   const [size, resize] = useState({ w: 0, h: 0 })
   const storage = 'swarmos.topology.' + g.url
   // 只有人工拖动的世界坐标需要保存，遥测变化只触发重绘。
-  const [manual, setManual] = useState<Positions>(() => JSON.parse(localStorage.getItem(storage) || '{}'))
+  const [manual, setManual] = useState<Positions>(() => {
+    try {
+      return JSON.parse(readSetting(storage) || '{}') ?? {}
+    } catch {
+      return {}
+    }
+  })
   const positions = { ...layout(g.agents), ...manual }
   const [camera, setCamera] = useState<{ center: Point; zoom: number }>()
   const [preview, setPreview] = useState(false)
@@ -150,7 +164,9 @@ export default function TopologyCanvas({ g, target, edit, disconnect, back, full
     const nodes: Circle[] = [
       { ...hub, id: 'ground', kind: 'Ground', r: 39 * scale, color: g.ready ? accent : red, label: 'Ground' },
     ]
-    const peers = g.agents.filter((a) => a.agent_online && !a.conflict).map((a) => screen(positions[a.agent_id]))
+    const peers = g.agents
+      .filter((a) => a.agent_online && !a.conflict)
+      .map((a) => screen(positions[a.agent_id]))
     if (preview) {
       for (let i = 0; i < peers.length; i++) {
         for (let j = i + 1; j < peers.length; j++) line(peers[i], peers[j], accent, true)
@@ -165,7 +181,10 @@ export default function TopologyCanvas({ g, target, edit, disconnect, back, full
       const lost = !a.agent_online || a.conflict
       const state = lost
         ? red
-        : a.control_state === 'HOLDING' || a.reconciling || a.telemetry_freshness !== 'FRESH' || (a.rtt_ms ?? 0) > 30
+        : a.control_state === 'HOLDING' ||
+            a.reconciling ||
+            a.telemetry_freshness !== 'FRESH' ||
+            (a.rtt_ms ?? 0) > 30
           ? color('amber')
           : green
       const hardware = !a.agent_online ? muted : a.device_connected ? green : red
@@ -184,7 +203,14 @@ export default function TopologyCanvas({ g, target, edit, disconnect, back, full
       const adapter = a.adapter_type ?? ''
       nodes.push(
         { ...p, id, kind: 'Agent', r: 28 * scale, color: state, label: id.slice(4, 12) },
-        { ...device, id, kind: 'Device', r: 9 * scale, color: hardware, label: adapterLabels[adapter] ?? adapter.toUpperCase() },
+        {
+          ...device,
+          id,
+          kind: 'Device',
+          r: 9 * scale,
+          color: hardware,
+          label: adapterLabels[adapter] ?? adapter.toUpperCase(),
+        },
       )
     }
     const url = new URL(g.url)
@@ -222,7 +248,10 @@ export default function TopologyCanvas({ g, target, edit, disconnect, back, full
   function zoomBy(factor: number, x = w / 2, y = h / 2) {
     const next = Math.min(3, Math.max(0.15, zoom * factor))
     const delta = 1 / zoom - 1 / next
-    setCamera({ zoom: next, center: { x: center.x + (x - w / 2) * delta, y: center.y + (y - h / 2) * delta } })
+    setCamera({
+      zoom: next,
+      center: { x: center.x + (x - w / 2) * delta, y: center.y + (y - h / 2) * delta },
+    })
     setHover(undefined)
   }
   function pointer(e: PointerEvent<HTMLCanvasElement>) {
@@ -241,17 +270,29 @@ export default function TopologyCanvas({ g, target, edit, disconnect, back, full
           <span className="muted">拖拽节点排布 · 拖拽空白平移 · 滚轮缩放</span>
         </div>
         <div className="glass legend">
-          <span><i className="good"/>正常</span>
-          <span><i className="amber"/>悬停 / 清理</span>
-          <span><i className="bad"/>断连 / 冲突</span>
-          <span><i className="peer-line"/>协同 / P2P</span>
+          <span>
+            <i className="good" />
+            正常
+          </span>
+          <span>
+            <i className="amber" />
+            悬停 / 清理
+          </span>
+          <span>
+            <i className="bad" />
+            断连 / 冲突
+          </span>
+          <span>
+            <i className="peer-line" />
+            协同 / P2P
+          </span>
         </div>
       </div>
       <div className="glass topo-tools">
         <button
           onClick={() => {
             setManual({})
-            localStorage.removeItem(storage)
+            saveSetting(storage, null)
             setCamera(undefined)
           }}
         >
@@ -264,14 +305,18 @@ export default function TopologyCanvas({ g, target, edit, disconnect, back, full
         <button onClick={() => zoomBy(1 / 1.2)}>−</button>
         <button onClick={() => zoomBy(1.2)}>+</button>
         <span className="tool-divider" />
-        <button className="expand" onClick={toggle}>{full ? '恢复分屏' : '全屏网图'}</button>
+        <button className="expand" onClick={toggle}>
+          {full ? '恢复分屏' : '全屏网图'}
+        </button>
         {full && <button onClick={() => back()}>返回 3D 地图</button>}
       </div>
       <div className="graph">
         <canvas
           ref={canvas}
           aria-label="机群节点拓扑"
-          onWheel={(e) => zoomBy(e.deltaY < 0 ? 1.12 : 1 / 1.12, e.nativeEvent.offsetX, e.nativeEvent.offsetY)}
+          onWheel={(e) =>
+            zoomBy(e.deltaY < 0 ? 1.12 : 1 / 1.12, e.nativeEvent.offsetX, e.nativeEvent.offsetY)
+          }
           onPointerDown={(e) => {
             if (e.button !== 0) return
             const { x, y, hit } = pointer(e)
@@ -300,7 +345,7 @@ export default function TopologyCanvas({ g, target, edit, disconnect, back, full
           onPointerUp={() => {
             const d = drag.current
             if (!d?.moved) select(d?.hit)
-            else if (d.latest) localStorage.setItem(storage, JSON.stringify(d.latest))
+            else if (d.latest) saveSetting(storage, JSON.stringify(d.latest))
             drag.current = undefined
           }}
           onPointerCancel={() => {

@@ -2,7 +2,7 @@ import type { BoundingSphere, Cartesian2, Cartesian3, ConstantPositionProperty, 
 import type { MapDrone as Drone } from '../types';
 import { llaToEnu } from '../../utils/geo';
 import { DRONE_HEADING_MARKER_PX, droneHeadingMarker } from '../droneHeadingMarker';
-import { boundsPoints, DRONE_FOOTPRINT_M, ground, originOf, scaleInfo, sceneShapes, siteGrid } from '../scene';
+import { mapColors, boundsPoints, DRONE_FOOTPRINT_M, ground, originOf, scaleInfo, sceneShapes, siteGrid } from '../scene';
 import type { Basemap, EntitySelection, IMapEngine, MapEngineCallbacks, MapSceneSnapshot, PointENU, ViewMode } from '../types';
 
 type Cesium = NonNullable<Window['Cesium']>;
@@ -82,10 +82,10 @@ export class CesiumMapEngine implements IMapEngine {
     this.aircraftLines = viewer.scene.primitives.add(new C.PolylineCollection({ modelMatrix: this.enuFrame }));
     const drawing = viewer.scene.primitives.add(new C.PolylineCollection());
     this.draftLine = drawing.add({ show: false, width: 2, material: C.Material.fromType('PolylineDash', {
-      color: C.Color.fromCssColorString('#d3fbff'), dashLength: 14,
+      color: C.Color.fromCssColorString(mapColors.dark.cyan), dashLength: 14,
     }) });
-    viewer.scene.globe.baseColor = C.Color.fromCssColorString('#0b1220');
-    viewer.scene.backgroundColor = C.Color.fromCssColorString('#0b1220');
+    viewer.scene.globe.baseColor = C.Color.fromCssColorString(mapColors.dark.bg);
+    viewer.scene.backgroundColor = C.Color.fromCssColorString(mapColors.dark.bg);
     if (viewer.scene.sun) viewer.scene.sun.show = false;
     if (viewer.scene.moon) viewer.scene.moon.show = false;
     viewer.scene.fog.enabled = false;
@@ -137,7 +137,7 @@ export class CesiumMapEngine implements IMapEngine {
       this.followed = undefined;
     }
     if (themeChanged) {
-      const background = C.Color.fromCssColorString(scene.theme === 'light' ? '#dce5f0' : '#0b1220');
+      const background = C.Color.fromCssColorString(mapColors[scene.theme].bg);
       viewer.scene.globe.baseColor = background;
       viewer.scene.backgroundColor = background;
     }
@@ -372,6 +372,7 @@ export class CesiumMapEngine implements IMapEngine {
     const C = this.cesium;
     const bounds = siteGrid();
     const light = this.scene?.theme === 'light';
+    const colors = light ? mapColors.light : mapColors.dark;
     const signature = JSON.stringify([originOf(this.scene), bounds, light]);
     if (signature === this.gridSignature) return;
     this.gridSignature = signature;
@@ -379,8 +380,8 @@ export class CesiumMapEngine implements IMapEngine {
     for (const marker of this.gridMarkers) viewer.entities.remove(marker);
     const lines = new C.PolylineCollection({ show: this.gridVisible });
     const { step, left, right, bottom, top } = bounds;
-    const material = C.Material.fromType('Color', { color: C.Color.fromCssColorString(light ? '#a5b9d0' : '#28415d') });
-    const axisMaterial = C.Material.fromType('Color', { color: C.Color.fromCssColorString(light ? '#5b809c' : '#528da7') });
+    const material = C.Material.fromType('Color', { color: C.Color.fromCssColorString(colors.grid) });
+    const axisMaterial = C.Material.fromType('Color', { color: C.Color.fromCssColorString(colors.axis) });
     const line = (x1: number, y1: number, x2: number, y2: number, axis = false) => {
       lines.add({
         positions: [this.cartesian({ x: x1, y: y1, z: ground.grid }), this.cartesian({ x: x2, y: y2, z: ground.grid })],
@@ -393,7 +394,7 @@ export class CesiumMapEngine implements IMapEngine {
     line(0, bottom, 0, top, true);
     this.gridLines = viewer.scene.primitives.add(lines);
     this.gridMarkers = ([[right, 0, 'E'], [0, top, 'N'], [0, 0, '原点']] as const).map(([x, y, text]) => {
-      const color = C.Color.fromCssColorString(light ? '#315d7f' : '#8ec4d6');
+      const color = C.Color.fromCssColorString(colors.coordinate);
       return viewer.entities.add({ show: this.gridVisible,
         position: this.cartesian({ x, y, z: ground.grid }),
         point: text === '原点' ? { pixelSize: 6, color } : undefined,
@@ -445,29 +446,30 @@ export class CesiumMapEngine implements IMapEngine {
       this.movingAircraft.add(id);
     }
     const model = this.models.get(id) ?? (online && this.mode === '3d' ? this.createModel(id) : undefined);
+    const colors = mapColors[this.scene?.theme ?? "dark"];
     if (model) {
       model.show = online && this.mode === '3d';
       model.colorBlendMode = C.ColorBlendMode.MIX;
       model.colorBlendAmount = selected ? .65 : .22;
-      model.color = selected ? C.Color.CYAN : C.Color.WHITE;
+      model.color = selected ? C.Color.fromCssColorString(colors.accent) : C.Color.WHITE;
     }
     const flat = this.mode === '2d';
     const billboard = flat || !online || !model?.ready;
     const label = drone.label;
-    const style = JSON.stringify([selected, online, billboard, this.mode, label]);
+    const style = JSON.stringify([selected, online, billboard, this.mode, label, this.scene?.theme]);
     if (aircraft.style === style) return reproject;
     aircraft.style = style;
     if (model?.show) model.modelMatrix = this.modelMatrix(aircraft.pose);
     const selection: EntitySelection = { kind: 'drone', id: drone.drone_id };
-    const color = selected ? C.Color.CYAN : online ? C.Color.WHITE : C.Color.GRAY;
+    const color = C.Color.fromCssColorString(selected ? colors.accent : online ? colors.cyan : colors.coordinate);
     const size = flat ? DRONE_HEADING_MARKER_PX : DRONE_FOOTPRINT_M;
     this.mark(id, { position: aircraft.position, billboard: {
-      image: flat ? droneHeadingMarker(online, selected) : '/icons/uav.svg',
+      image: flat ? droneHeadingMarker(online, selected, this.scene?.theme) : '/icons/uav.svg',
       width: size, height: size, sizeInMeters: !flat, show: billboard,
       color: flat ? C.Color.WHITE : color, rotation: aircraft.rotation, disableDepthTestDistance: Infinity,
     } });
     this.mark(id + '-label', { position: aircraft.position, billboard: label ? {
-      image: this.labelPlate(id, label), pixelOffset: new C.Cartesian2(0, -44), disableDepthTestDistance: Infinity,
+      image: this.labelPlate(id, label, selected), pixelOffset: new C.Cartesian2(0, -44), disableDepthTestDistance: Infinity,
     } : undefined });
     aircraft.stem.material.uniforms.color = color.withAlpha(.65);
     aircraft.footprint.material.uniforms.color = color.withAlpha(.8);
@@ -594,21 +596,22 @@ export class CesiumMapEngine implements IMapEngine {
     });
     return model;
   }
-  private labelPlate(id: string, text: string) {
+  private labelPlate(id: string, text: string, selected: boolean) {
+    const colors = mapColors[this.scene?.theme ?? 'dark'];
+    const key = JSON.stringify([text, selected, this.scene?.theme]);
     const cached = this.labelImages.get(id);
-    if (cached?.dataset.text === text) return cached;
+    if (cached?.dataset.text === key) return cached;
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d')!;
     ctx.font = '600 12px sans-serif';
     canvas.width = Math.ceil(ctx.measureText(text).width) + 18;
     canvas.height = 24;
     ctx.font = '600 12px sans-serif';
-    const gradient = ctx.createLinearGradient(0, 0, 0, 24);
-    gradient.addColorStop(0, '#155282'); gradient.addColorStop(1, '#0e8994');
-    ctx.fillStyle = gradient; ctx.strokeStyle = '#55e5ff';
+    ctx.fillStyle = colors.plate;
+    ctx.strokeStyle = selected ? colors.accent : colors.border;
     ctx.beginPath(); ctx.roundRect(.5, .5, canvas.width - 1, 23, 5); ctx.fill(); ctx.stroke();
-    ctx.fillStyle = '#ecfcff'; ctx.textBaseline = 'middle'; ctx.fillText(text, 9, 12);
-    canvas.dataset.text = text;
+    ctx.fillStyle = colors.text; ctx.textBaseline = 'middle'; ctx.fillText(text, 9, 12);
+    canvas.dataset.text = key;
     this.labelImages.set(id, canvas);
     return canvas;
   }

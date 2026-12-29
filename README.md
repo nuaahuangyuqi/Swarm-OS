@@ -1,5 +1,7 @@
 # 无人集群操作系统
 
+**[新手部署操作手册](docs/guides/deployment-guide.md)** · 从本机仿真到局域网多机，逐步演练。
+
 **[无人机小白真机接入与局域网 SSH 部署实操手册](docs/guides/real-drone-onboarding.md)** · 先做 PX4 SITL，再做拆桨台架检查。
 
 ## 目录结构

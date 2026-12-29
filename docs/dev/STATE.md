@@ -1,12 +1,12 @@
 # STATE.md · 开发热记忆（唯一进度真相）
 
 - **初始审计基线**：Git `c23257111c4ff2a6d738848ef6860fc4143358ea`
-- **最近已验收批次**：Batch 11 / T31–T32 + D09 真机接入教程（工作区未提交，基线 `724b68b`，归档见 [batch-11-T31-T32.md](archive/batch-11-T31-T32.md)）
-- **最近有记录的完整回归**：`Batch 11` 返工（无 `PYTHONPATH`，基线 `724b68b` 未提交）：Codex 实跑 unit + integration 230 passed；独立验收复跑 `test_px4_bridge.py` 32 passed、M4 `smoke` 与 `faults --trials 1`、`py_compile`、`git diff --check` 全部通过
-- **当前阶段**：阶段 5 · 真机接入（本机软件代码与 D09 接入教程已全部收齐，仅剩现场 `T33`/`T34`）
-- **当前批次**：待派单（`T33` SITL 与拆桨台架验收 / `T34` 双机联合实飞验收）
+- **最近已验收批次**：Batch 12 / Web UI 正式前端升级与后端只读观测补齐（工作区未提交，基线 `21b71bc`，归档见 [batch-12-web-ui.md](archive/batch-12-web-ui.md)）
+- **最近有记录的完整回归**：`Batch 12` 返工（无 `PYTHONPATH`，基线 `21b71bc` 未提交）：`apps/web_ui` `npm run build` 53 模块 0 错误；unit + integration 230 passed；M4 `smoke` PASS（双机 `missed=0`）；独立真实后端 + `vite preview` + Headless Chrome CDP 联调通过；`git diff --check` 零告警
+- **当前阶段**：阶段 5 · 真机接入（T01–T32、D09 教程与 Batch 12 正式前端升级均已验收，仅剩现场 `T33`/`T34` 及可选服务端 SSH 部署通道）
+- **当前批次**：待派单（可选：安全关键服务端 SSH/rsync 部署通道批次，或按 D09 推进现场 `T33`/`T34`）
 - **真机驱动基线（D09）**：`the-ninth-moon/drone_ws` — ROS 1 `master · v2.1-ros1` + ROS 2 `ros2-humble · v2.1-ros2`（按路线 A，节点 4 仿真收口后于节点 5 一并引入本仓库独立隔离目录，配套 ROS 1/2 Bridge 与小白接入教程）
-- **排除范围**：`web_ui` 前端实现延期；不引入 `drone_server` UDP v2.1 与 `sim_uav`；不改 `docs/m4_experiments/` 历史报告
+- **排除范围**：不引入 `drone_server` UDP v2.1 与 `sim_uav`；不改 `docs/m4_experiments/` 历史报告；本批不在 Ground 端开放服务端 SSH/shell 执行接口
 
 ## 设计与交接
 
@@ -59,4 +59,4 @@
 - [ ] `T34` P2 双机联合实飞验收（`FLY`）
 
 ## 下一步
-- 本机所有软件开发任务（`T01–T32`）与 D09《无人机小白真机接入与局域网 SSH 部署实操手册》已全部验收通过。建议先提交当前 `Batch 11` 工作区改动；后续按现场条件依据 [real-drone-onboarding.md](../guides/real-drone-onboarding.md) 推进 `T33`（Linux PX4 SITL 与拆桨台架验收）和 `T34`（双机联合实飞验收）。
+- `Batch 12` 已验收通过并归档（当前改动尚未提交）。建议先提交 `Batch 12` 工作区改动；随后可在本地启动 `swarm_ground` + 仿真 `swarm_agent` + `apps/web_ui` 实操体验新版前端，按需决定是否另开安全关键批次接入服务端真实 SSH/rsync 部署通道，或依 [real-drone-onboarding.md](../guides/real-drone-onboarding.md) 推进现场 `T33`（Linux PX4 SITL 与拆桨台架验收）和 `T34`（双机联合实飞验收）。
