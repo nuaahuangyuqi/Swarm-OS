@@ -102,7 +102,7 @@ class PendingResults:
         self.items = {}
 
     def add(self, run, result):
-        self.items.setdefault(run, dict(result=result, sent=0, attempts=0, request=None))
+        self.items.setdefault(run, dict(result=result, sent=0, attempts=0, requests=set()))
 
     def flush(self, channel, reconnect=False):
         for run, entry in self.items.items():
@@ -110,11 +110,12 @@ class PendingResults:
                 continue
             msg = channel.send("run.result", {"host": self.host, "run_id": run,
                                               "result": entry["result"]}, run_id=run)
-            entry.update(request=msg.msg_id, sent=monotonic(), attempts=entry["attempts"] + 1)
+            entry["requests"].add(msg.msg_id)
+            entry.update(sent=monotonic(), attempts=entry["attempts"] + 1)
 
     def confirm(self, msg):
         entry = self.items.get(msg.run_id)
-        if (entry and msg.reply_to == entry["request"] and msg.payload["host"] == self.host
+        if (entry and msg.reply_to in entry["requests"] and msg.payload["host"] == self.host
                 and msg.payload["run_id"] == msg.run_id
                 and msg.payload["status"] in ("STORED", "EXPIRED")):
             del self.items[msg.run_id]

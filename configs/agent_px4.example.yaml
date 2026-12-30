@@ -4,6 +4,7 @@ device_token: "<替换为独立预共享凭据>"
 source_type: "real"             # SITL 联调时设为 "sim"
 device_type: "uav"
 adapter_type: "px4_bridge"
+tls_ca_cert: null  # wss 使用的 CA 证书路径，相对本配置文件目录
 ground_url: "wss://192.168.1.10:8765"  # 隔离仿真内网可用 ws://
 
 local_frame_offset:
@@ -13,10 +14,11 @@ local_frame_offset:
   dyaw_rad: 0.0
 
 adapter_config:
-  ros_distro: "noetic"          # 后续扩展 "humble" 共用同一协议
+  # ROS 发行版由外部 Bridge 选择，Noetic 与 Humble 共用 UDS 协议。
   bridge_socket: "/run/swarm/px4_bridge_dev-px4-01.sock"
   state_timeout_ms: 1500
-  cmd_timeout_s: 5.0
+  cmd_timeout_s: 10.0
+  takeoff_tolerance_m: 0.1  # 仅真机起飞确认，SITL 固定 0.1 m
   max_speed_mps: 2.0
   max_vertical_speed_mps: 1.0
   max_yaw_rate_radps: 1.0

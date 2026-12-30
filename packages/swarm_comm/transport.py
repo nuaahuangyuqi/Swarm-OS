@@ -25,6 +25,8 @@ def noop(*args):
 
 def configure_socket(transport, config, stream=False):
     sock = transport.get_extra_info("socket")
+    if sock is None:
+        return
     size = config.stream_sndbuf if stream else config.sndbuf
     if size is not None:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, size)

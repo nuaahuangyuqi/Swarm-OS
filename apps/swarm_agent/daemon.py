@@ -3,7 +3,7 @@ import asyncio
 import logging
 import ssl
 import time
-from collections import Counter
+from collections import Counter, deque
 
 from swarm_comm.client import AgentClient
 from swarm_comm.local import LocalHost, local_command
@@ -17,7 +17,7 @@ from .adapters.px4_bridge import Px4BridgeAdapter
 from .adapters.sim import SimAdapter
 from .arbitrator import MotionArbitrator
 from .config import AgentConfig
-from .packages import PackageStore
+from .packages import PackageStore, PrimitiveInUse
 from .supervisor import ProcessSupervisor
 
 
@@ -40,6 +40,8 @@ class AgentDaemon:
         self.motion = MotionArbitrator(self.schedule, self.adapter, self.store, self.event)
         if isinstance(adapter, Px4BridgeAdapter):
             adapter.on_fault = self._adapter_fault
+            adapter.run_active = lambda: bool(self.schedule.active or self._starting_main)
+            self._starting_main = False
         self.schedule.on_revoke = self.motion.revoked
         self.results = PendingResults(config.agent_id)
         self.uplink = Uplink()
@@ -57,6 +59,7 @@ class AgentDaemon:
         self.queued_starts = set()
         self.latest = None
         self.last_status = {}
+        self.terminal_runs = deque(maxlen=256)
         self.reported = set()
         self.protection = None
         self.boot = uid("aboot")
@@ -119,7 +122,7 @@ class AgentDaemon:
             self.sync()
 
     def status(self, run, status):
-        if self.last_status.get(run) == status:
+        if run in self.terminal_runs or self.last_status.get(run) == status:
             return
         self.last_status[run] = status
         self.sequences[run] += 1
@@ -128,14 +131,18 @@ class AgentDaemon:
                               component_role="agent", status=status, state_seq=self.sequences[run],
                               updated_at_ms=time.time_ns() // 1_000_000), run_id=run)
         if status in ("FAILED", "STOPPED", "SUCCEEDED"):
+            # 进程回收前仍可能生成快照，终态序号不能回退到零。
+            if len(self.terminal_runs) == self.terminal_runs.maxlen:
+                self.sequences.pop(self.terminal_runs[0], None)
+            self.terminal_runs.append(run)
             self.last_status.pop(run, None)
-            self.sequences.pop(run, None)
 
     def lost(self, run, tags):
         if run == self.active and not self.schedule.running:
             # 已报 READY 的算法若在放行前失联，不能再确认激活。
             self.schedule.revoke(run)
             self.status(run, "FAILED")
+            self.local.background(self.stop(run))
         if tags:
             self.event("CAPABILITY_LOST", "ERROR", run)
 
@@ -180,7 +187,7 @@ class AgentDaemon:
         return self.latest.model_dump()
 
     async def telemetry(self, msg):
-        if self.latest is None:
+        if self.adapter.device_connected or self.latest is None:
             self.client.next_sample()
         await self.local.send(msg.run_id, "telemetry.push", self.latest.model_dump(), reply_to=msg.msg_id)
 
@@ -222,6 +229,8 @@ class AgentDaemon:
                 return
             return await self.local.control_result(msg, "REJECTED", error_code=1001)
         if stream:
+            if not self.client.can_control(cmd.run_id, received):
+                return
             self.stream_seq = cmd.seq
             self.motion.stream(cmd)
             return
@@ -254,14 +263,23 @@ class AgentDaemon:
                 return reject(1001)
             if main and self.active:
                 return reject(5001)
-            if main and (not self.adapter.device_connected or self.motion.safety_fault):
-                return reject(2004 if self.motion.safety_fault else 2002)
+            if main:
+                if not self.adapter.device_connected:
+                    return reject(2002)
+                if isinstance(self.adapter, Px4BridgeAdapter):
+                    if self.adapter.live_fault or not self.adapter.can_reset_run_faults():
+                        return reject(2004)
+                elif self.motion.safety_fault:
+                    return reject(2004)
             if role:
                 error = self.store.check(cfg, self.snapshot().effective_capabilities)
                 if error:
                     return reject(error)
             if main:
-                self.adapter.takeover_seen = False
+                if isinstance(self.adapter, Px4BridgeAdapter):
+                    self.adapter.reset_run_faults()
+                else:
+                    self.adapter.takeover_seen = False
 
         async def launch(run, role):
             context = {k: cfg.get(k) for k in ("inputs", "peers", "participants", "enu_origin",
@@ -274,12 +292,15 @@ class AgentDaemon:
                 not self.adapter.device_connected or self.motion.safety_fault or self.adapter.takeover_seen))
 
         new = run not in self.schedule.configs
+        self._starting_main = main and new
         try:
             ack = await self.schedule.start(cfg, launch, cancel_check=cancelled, on_abort=self.supervisor.stop)
         except (OSError, RuntimeError, TimeoutError):
             self.schedule.mark_ended(run)
             self.status(run, "FAILED")
             return reject(5003 if main else 3003)
+        finally:
+            self._starting_main = False
         if new and ack["status"] == "READY":
             if main:
                 self.motion.grant()
@@ -302,6 +323,10 @@ class AgentDaemon:
             started = time.monotonic_ns()
             try:
                 await self.supervisor.stop(run)
+            except TimeoutError:
+                logging.exception("进程组回收超时 %s", run)
+                self.status(run, "FAILED")
+                return dict(run_id=run, status="FAILED")
             finally:
                 # 断链取消调度时，supervisor 也可能已经强制回收了进程。
                 if run not in self.supervisor.children:
@@ -325,6 +350,8 @@ class AgentDaemon:
         else:
             try:
                 await self.store.activate(body["package_id"], body["capability"], body["enabled"])
+            except PrimitiveInUse:
+                error = 5001
             except Exception:
                 logging.exception("原语切换失败")
                 error = 3001
@@ -404,4 +431,11 @@ class AgentDaemon:
                     if self.protection:
                         await self.protection
         finally:
+            pending = set(self.motion.tasks)
+            if self.active:
+                self.schedule.revoke(self.active)
+            pending.update(self.motion.cancellations)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
             await self.adapter.disconnect()

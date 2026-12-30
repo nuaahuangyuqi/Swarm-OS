@@ -1,4 +1,4 @@
-import { fmt, phrase, eligible } from '../api/client'
+import { canRestResume, fmt, phrase, eligible } from '../api/client'
 import type { Ground } from '../api/useGround'
 
 export default function FleetDock({
@@ -34,7 +34,7 @@ export default function FleetDock({
               {a.agent_id}　{fmt(a.telemetry?.rel_alt_m)} m　{phrase(a)}
             </button>
             {a.control_state === 'HOLDING' && (
-              <button disabled={!eligible(a)} title="恢复悬停" onClick={() => g.resume(a.agent_id)}>
+              <button disabled={!canRestResume(g.run, a)} title="恢复悬停" onClick={() => g.resume(a.agent_id)}>
                 ↻
               </button>
             )}

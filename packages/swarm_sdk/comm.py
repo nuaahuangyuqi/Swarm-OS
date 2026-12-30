@@ -27,19 +27,34 @@ class Comm:
             await self.sdk.ws.send(receipt(msg, status).model_dump_json())
 
     async def send(self, target, data, *, topic="default", delivery="BEST_EFFORT"):
-        packet = self.sender.packet(target, delivery, data, topic)
         if delivery == "BEST_EFFORT":
-            return await self.send_packet(packet)
-        self.sdk._check_connection()
-        if self.sdk.is_stopping:
-            return RpcResult("NOT_SENT")
+            self.sdk._check_connection()
+            if self.sdk.is_stopping:
+                raise asyncio.CancelledError
+            return await self.send_packet(self.sender.packet(target, delivery, data, topic))
         ws = self.sdk.ws
+        attempted = False
 
         def current():
             return self.sdk.ws is ws and not self.sdk.is_stopping and ws.close_code is None
 
-        result = await self.sdk._wait(self.sender.reliable(ws, packet, current))
-        return result[0] if result else RpcResult("TIMEOUT_UNKNOWN")
+        async def deliver():
+            nonlocal attempted
+            if not current():
+                return RpcResult("NOT_SENT")
+            packet = self.sender.packet(target, delivery, data, topic)
+            # reliable 在首次写入之前不让出事件循环。
+            attempted = True
+            result, _, _ = await self.sender.reliable(ws, packet, current)
+            return result
+
+        if not ws or self.sdk.disconnected or not current():
+            return RpcResult("NOT_SENT")
+        try:
+            result = await self.sdk._wait(deliver())
+        except ConnectionError:
+            result = None
+        return result or RpcResult("TIMEOUT_UNKNOWN" if attempted else "NOT_SENT")
 
     async def send_packet(self, packet):
         self.sdk._check_connection()

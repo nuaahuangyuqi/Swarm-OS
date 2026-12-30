@@ -176,6 +176,19 @@ class AgentClient:
                     context_epoch=self.context[1]), reply_to=msg.msg_id, run_id=msg.run_id)
 
     async def command(self, ch, msg, received):
+        try:
+            await self._command(ch, msg, received)
+        except EmergencyTimeout:
+            raise
+        except Exception:
+            logging.exception("控制派发失败 %s", msg.msg_id)
+            await self.send_ack(ch, msg, self.failure(msg))
+
+    @staticmethod
+    def failure(msg):
+        return Ack(cmd_id=msg.payload["cmd_id"], status="REJECTED", error_code=5003)
+
+    async def _command(self, ch, msg, received):
         cmd = Command.model_validate(msg.payload)
 
         def check():
@@ -206,6 +219,16 @@ class AgentClient:
                 reply_to=msg.msg_id, run_id=msg.run_id)
 
     async def emergency(self, ch, gate, msg, received):
+        try:
+            await self._emergency(ch, gate, msg, received)
+        except EmergencyTimeout:
+            self.trace("urgent", msg.payload["cmd_id"], self.context[0], "TIMEOUT_UNKNOWN")
+        except Exception:
+            logging.exception("紧急控制派发失败 %s", msg.msg_id)
+            ch.send("control.emergency_ack", self.failure(msg).wire(supports_reason=self.supports_reason),
+                    reply_to=msg.msg_id, run_id=msg.run_id)
+
+    async def _emergency(self, ch, gate, msg, received):
         result = None
         payload = Emergency.model_validate(msg.payload)
         reason = gate.check(payload, *self.context, received, commit=False)
@@ -217,13 +240,9 @@ class AgentClient:
             if reason == "accepted":
                 if self.schedule and self.schedule.starting:
                     self.schedule.mark_ended(self.schedule.starting)
-                try:
-                    result = self.on_emergency(payload)
-                    if isawaitable(result):
-                        result = await result
-                except EmergencyTimeout:
-                    self.trace("urgent", payload.cmd_id, self.context[0], "TIMEOUT_UNKNOWN")
-                    return
+                result = self.on_emergency(payload)
+                if isawaitable(result):
+                    result = await result
                 if result is False or (isinstance(result, Ack) and result.status == "REJECTED"):
                     reason = "rejected"
         accepted = reason == "accepted"
@@ -339,14 +358,21 @@ class AgentClient:
                             await self.handle_other(ch, await pending.get())
 
                     async with asyncio.TaskGroup() as jobs:
+                        inflight = set()
+
+                        def start_control(coro):
+                            task = jobs.create_task(coro)
+                            inflight.add(task)
+                            task.add_done_callback(inflight.discard)
+
                         async def receive(msg):
                             if msg.msg_type == "control.stream":
                                 logging.warning("忽略当前控制通道未处理的帧 %s", msg.msg_type)
                                 return
                             if msg.msg_type == "control.emergency":
-                                jobs.create_task(self.emergency(ch, gate, msg, time.monotonic()))
+                                start_control(self.emergency(ch, gate, msg, time.monotonic()))
                             elif msg.msg_type == "control.discrete":
-                                jobs.create_task(self.command(ch, msg, time.monotonic()))
+                                start_control(self.command(ch, msg, time.monotonic()))
                             elif msg.msg_type in ("run.start", "run.stop", "run.activate", "primitive.activate"):
                                 # 立即失效，耗时的进程回收仍按队列顺序执行。
                                 if (msg.msg_type == "run.stop" and self.schedule and msg.run_id
@@ -367,6 +393,8 @@ class AgentClient:
                         except (ConnectionClosed, OSError, TimeoutError):
                             pass
                         finally:
+                            for task in inflight:
+                                task.cancel()
                             # 启动授权不能跨控制连接继承，已运行任务仍走原断联保护。
                             if self.schedule and self.schedule.active and not self.schedule.running:
                                 run = self.schedule.active
@@ -377,6 +405,10 @@ class AgentClient:
                 raise
             except (ConnectionClosed, OSError, TimeoutError):
                 pass
+            except (ValueError, ExceptionGroup) as exc:
+                if isinstance(exc, ExceptionGroup) and exc.subgroup(ssl.SSLCertVerificationError):
+                    raise
+                logging.warning("控制协议异常，退避重连", exc_info=True)
             if self.recovery:
                 self.recovery.sync = None
             delays = self.config.backoff_s

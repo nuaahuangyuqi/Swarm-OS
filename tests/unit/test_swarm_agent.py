@@ -48,7 +48,7 @@ def test_packages_and_activation(tmp_path):
     with pytest.raises(ValueError):
         asyncio.run(agent.store.activate("pkg.test.conflict", "control.basic", False))
     assert "control.basic" in agent.store.effective()
-    with pytest.raises(ValueError, match="多个"):
+    with pytest.raises(ValueError, match="control.basic"):
         asyncio.run(agent.store.activate("pkg.test.conflict", "control.basic"))
 
 
@@ -266,7 +266,7 @@ def test_managed_primitive_and_stream(monkeypatch):
         providers = {plugin.capability: plugin, "control.l1_velocity": velocity, "control.sub": sub}
         monkeypatch.setattr(agent.store, "provider", providers.get)
         stream = Stream(context_epoch=agent.epoch, run_id="r", seq=1, mode="velocity",
-                        frame="ENU", payload={}, timestamp_ms=0)
+                        frame="ENU", payload=dict(vx_mps=1, vy_mps=0, vz_mps=0), timestamp_ms=0)
         assert motion.stream(stream)
         velocity.on_stream.assert_called_once_with(stream, motion.motion_token, motion)
         gate = asyncio.Event()
@@ -362,3 +362,165 @@ def test_flight_phase_and_managed_completion(monkeypatch):
         assert reports.empty()
 
     asyncio.run(asyncio.wait_for(scenario(), 2))
+
+
+def test_basic_monitor_survives_short_disconnect():
+    async def scenario():
+        d = await flying()
+        await asyncio.sleep(0)
+        d.adapter.motion_delay = 0.2
+        statuses = []
+        d.motion.on_status = lambda item, local: statuses.append(item.status)
+        assert (await d.motion.discrete(command(d, "takeoff", alt_rel_m=4))).status == "ACCEPTED"
+        d.adapter.set_connected(False)
+        await d.motion.watchdog(0)
+        await asyncio.sleep(0.06)
+        assert not statuses and d.motion.current
+        d.adapter.set_connected(True)
+        # Sim 断连会清除待执行动作，模拟恢复后收到飞控已到达的新高度。
+        d.adapter.z = 4
+        await d.motion.watchdog(0)
+        await asyncio.sleep(0.3)
+        assert statuses == ["SUCCEEDED"]
+
+    asyncio.run(scenario())
+
+
+def test_process_group_stop():
+    import os
+    import sys
+    from unittest.mock import Mock
+    from swarm_agent.supervisor import ProcessSupervisor
+
+    async def scenario():
+        exited = Mock()
+        supervisor = ProcessSupervisor(None, exited)
+        child = "import time; time.sleep(60)"
+        script = f"""import subprocess, sys, signal
+p = subprocess.Popen([sys.executable, '-c', {child!r}])
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(p.wait()))
+print(p.pid, flush=True)
+signal.pause()
+"""
+        proc = await asyncio.create_subprocess_exec(sys.executable, "-c", script, start_new_session=True,
+                                                    stdout=asyncio.subprocess.PIPE)
+        supervisor.children["r"] = proc
+        supervisor.monitors["r"] = asyncio.create_task(supervisor._monitor("r", proc))
+        grandchild = int(await proc.stdout.readline())
+        await asyncio.gather(supervisor.stop("r"), supervisor.stop("r"))
+        assert not supervisor.children and not supervisor.monitors and not exited.called
+        with pytest.raises(ProcessLookupError):
+            os.kill(grandchild, 0)
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_pre_release_loss_and_timeout():
+    from unittest.mock import AsyncMock, Mock
+
+    async def scenario():
+        agent = AgentDaemon(load_config(CONFIG))
+        agent.client = Mock(control=Mock(closed=False))
+        agent.schedule.active = "r"
+        agent.schedule.configs["r"] = dict(kind="main_task", component_role="agent")
+        agent.supervisor.stop = AsyncMock()
+        agent.status("r", "STARTING")
+        agent.lost("r", [])
+        await asyncio.gather(*agent.local.notifications)
+        agent.exited("r", 1)
+        agent.supervisor.stop.assert_awaited_once_with("r")
+        frames = [call.args[1] for call in agent.channel.send.call_args_list if call.args[0] == "instance.status"]
+        assert [(f["state_seq"], f["status"]) for f in frames] == [(1, "STARTING"), (2, "FAILED")]
+        agent.schedule.configs["s"] = dict(kind="service", component_role="agent")
+        agent.supervisor.children["s"] = Mock()
+        agent.supervisor.stop.side_effect = TimeoutError
+        assert (await agent.stop("s"))["status"] == "FAILED"
+
+    asyncio.run(scenario())
+
+
+def test_config_and_local_sampling(tmp_path):
+    import yaml
+    from unittest.mock import AsyncMock, Mock
+    from swarm_common import Envelope
+
+    data = yaml.safe_load(CONFIG.read_text())
+    path = tmp_path / "agent.yaml"
+    path.write_text(yaml.safe_dump(dict(data, tls_ca_cert="cert.pem", device_token="hidden_token")))
+    cfg = load_config(path)
+    assert "hidden_token" not in repr(cfg) and cfg.tls_ca_cert == str(tmp_path / "cert.pem")
+
+    async def scenario():
+        agent = AgentDaemon(load_config(CONFIG))
+        await agent.adapter.connect()
+        agent.client = Mock(next_sample=lambda: agent.sample("s", 2))
+        agent.local.send = AsyncMock()
+        agent.sample("s", 1)
+        agent.adapter.x = 4
+        msg = Mock(run_id="r", msg_id="m")
+        await agent.telemetry(msg)
+        assert agent.local.send.call_args.args[2]["enu_pose"]["x_e_m"] == 4
+        agent.client.can_control.return_value = False
+        agent.motion.stream = Mock()
+        name = agent.config.agent_id
+        await agent.control(Envelope(sender=name, target=name, run_id="r", msg_type="control.stream",
+                                     payload=dict(mode="velocity", frame="ENU", payload={})))
+        agent.client.can_control.assert_called_once()
+        agent.motion.stream.assert_not_called()
+
+    asyncio.run(scenario())
+
+
+def test_primitive_override_dependency_and_hash(tmp_path):
+    import yaml
+    from swarm_agent.packages import PackageStore, PrimitiveInUse
+
+    async def scenario():
+        for name, tag, required in [("velocity", "control.l1_velocity", []),
+                                    ("override", "control.l1_velocity", []),
+                                    ("motion", "control.l2_motion", []),
+                                    ("route", "control.l3_route", ["control.l2_motion"])]:
+            folder = tmp_path / name
+            (folder / "agent").mkdir(parents=True)
+            (folder / "agent/__init__.py").write_text("from .helper import Plugin")
+            (folder / "agent/helper.py").write_text("class Plugin:\n    def reset(self): pass\n")
+            component = dict(entrypoint="agent:Plugin", required_capabilities=required, provided_capabilities=[tag])
+            manifest = dict(manifest_version="1", package_id="pkg.test." + name, version="1", name=name,
+                            kind="primitive", inputs=dict(spatial_type="none"), components=dict(agent=component))
+            (folder / "manifest.yaml").write_text(yaml.safe_dump(manifest))
+        store = PackageStore(tmp_path, tmp_path / "builtin", ["control.l1_velocity"])
+        await store.activate("pkg.test.velocity", "control.l1_velocity")
+        assert store.provider("control.l1_velocity")
+        with pytest.raises(ValueError, match="多个"):
+            await store.activate("pkg.test.override", "control.l1_velocity")
+        await store.activate("pkg.test.motion", "control.l2_motion")
+        await store.activate("pkg.test.route", "control.l3_route")
+        with pytest.raises(PrimitiveInUse):
+            await store.activate("pkg.test.motion", "control.l2_motion", False)
+        await store.activate("pkg.test.velocity", "control.l1_velocity", False)
+        (tmp_path / "velocity/agent/helper.py").write_text("pass")
+        with pytest.raises(ValueError, match="摘要"):
+            await store.activate("pkg.test.velocity", "control.l1_velocity")
+
+    asyncio.run(scenario())
+
+
+def test_agent_shutdown_revokes_motion(monkeypatch):
+    async def scenario():
+        agent = AgentDaemon(load_config(CONFIG))
+        pending = []
+
+        async def connected(client):
+            agent.schedule.active = "r"
+            agent.motion.grant()
+            for tasks in (agent.motion.tasks, agent.motion.cancellations):
+                task = asyncio.create_task(asyncio.Event().wait())
+                tasks.add(task)
+                pending.append(task)
+
+        monkeypatch.setattr("swarm_agent.daemon.AgentClient.run", connected)
+        await agent.run()
+        assert not agent.active and not agent.adapter.device_connected
+        assert len(pending) == 2 and all(task.cancelled() for task in pending)
+
+    asyncio.run(scenario())

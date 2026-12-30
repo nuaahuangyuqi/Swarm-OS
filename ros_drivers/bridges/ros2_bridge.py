@@ -10,6 +10,8 @@ def mapping(node):
         client = node.create_client(cls, path)
 
         async def call(fields):
+            if not client.service_is_ready():
+                raise RuntimeError("ROS 2 service unavailable")
             pending = client.call_async(cls.Request(**fields))
             try:
                 while not pending.done():

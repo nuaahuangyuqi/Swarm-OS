@@ -1,5 +1,6 @@
 """每个地面组件单独绑定 IPC，进程退出后才释放对应记录。"""
 import asyncio
+import logging
 
 from swarm_comm.local import spawn_component
 
@@ -50,4 +51,8 @@ class GroundProcessSupervisor:
                 raise
 
     async def close(self):
-        await asyncio.gather(*(self.stop(key) for key in list(self.children)))
+        keys = list(self.children)
+        results = await asyncio.gather(*(self.stop(key) for key in keys), return_exceptions=True)
+        for key, result in zip(keys, results):
+            if isinstance(result, BaseException):
+                logging.error("地面进程回收失败 %s", key, exc_info=result)

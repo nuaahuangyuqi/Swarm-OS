@@ -62,6 +62,8 @@ def test_context_and_lifecycle(monkeypatch):
                 xy = ctx.wgs84_to_enu(30.001, 120.001)
                 assert xy == pytest.approx((96.49, 110.85), abs=0.05)
                 assert ctx.enu_to_wgs84(*xy) == pytest.approx((30.001, 120.001))
+                with pytest.raises(ValueError):
+                    ctx.enu_to_wgs84(0, 10000000)
                 with pytest.raises(AttributeError):
                     ctx.host = "other"
                 ctx.inputs.params.clear()
@@ -235,3 +237,22 @@ def test_capability_lost_isolates_closed_client(monkeypatch):
                 lost.assert_called_once_with("service", ["vision.target"])
 
     asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+def test_uncertain_limit_preserves_accepted():
+    from types import SimpleNamespace
+    from swarm_sdk.control import Control
+
+    async def scenario():
+        async def send(kind, data, response, target):
+            if data["action"] == "hold":
+                raise TimeoutError
+            return dict(cmd_id=data["cmd_id"], outcome="ACCEPTED")
+
+        control = Control(SimpleNamespace(host="ground", _send=send))
+        accepted = await control.call("control.basic", "land")
+        unknown = [await control.call("control.basic", "hold") for _ in range(257)]
+        assert accepted.cmd_id in control.active and len(control.active) == 257
+        assert unknown[0].cmd_id not in control.active and unknown[-1].cmd_id in control.active
+
+    asyncio.run(scenario())

@@ -95,7 +95,7 @@ export default function MissionDrawer({
   saved: MapDraft | null
   draw: (type: Geometry) => void
 }) {
-  const tasks = g.packages.filter((p) => p.kind === 'main_task')
+  const tasks = g.packages.filter((p) => p.kind === 'main_task' && p.package_id !== 'pkg.builtin.manual_control')
   const chosen = tasks.find((p) => p.package_id === pkg) ?? tasks[0]
   const type = chosen?.spatial_type
   const draft = saved?.type === type ? saved : undefined

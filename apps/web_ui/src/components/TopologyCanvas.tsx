@@ -1,6 +1,6 @@
 import { readSetting, saveSetting } from '../utils/storage'
-import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from 'react'
-import { fmt, phrase, type Agent } from '../api/client'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
+import { groundUrl, fmt, phrase, type Agent } from '../api/client'
 import type { Ground } from '../api/useGround'
 
 type Point = { x: number; y: number }
@@ -70,8 +70,30 @@ function Details({ g, item }: { g: Ground; item: Item }) {
   )
 }
 
+function makeBackground(el: HTMLCanvasElement, ratio: number, theme: string) {
+  const layer = document.createElement('canvas')
+  layer.width = el.width
+  layer.height = el.height
+  const ctx = layer.getContext('2d')!
+  const style = getComputedStyle(el)
+  const color = (key: string) => style.getPropertyValue('--' + key).trim()
+  const colors = {
+    bg: color('bg'), card: color('card'), text: color('text'), accent: color('accent'),
+    red: color('red'), green: color('green'), muted: color('muted'), amber: color('amber'),
+  }
+  ctx.fillStyle = colors.bg
+  ctx.fillRect(0, 0, layer.width, layer.height)
+  ctx.scale(ratio, ratio)
+  ctx.fillStyle = color('line')
+  for (let x = 12; x < layer.width / ratio; x += 24)
+    for (let y = 12; y < layer.height / ratio; y += 24) ctx.fillRect(x, y, 1.5, 1.5)
+  return { layer, colors, theme, ratio }
+}
+
 export default function TopologyCanvas({ g, target, edit, disconnect, back, full, toggle }: Props) {
   const canvas = useRef<HTMLCanvasElement>(null)
+  const background = useRef<ReturnType<typeof makeBackground>>()
+  const url = useMemo(() => groundUrl(g.url), [g.url])
   const [size, resize] = useState({ w: 0, h: 0 })
   const storage = 'swarmos.topology.' + g.url
   // 只有人工拖动的世界坐标需要保存，遥测变化只触发重绘。
@@ -127,19 +149,14 @@ export default function TopologyCanvas({ g, target, edit, disconnect, back, full
       el.height = Math.round(h * ratio)
     }
     ctx.setTransform(ratio, 0, 0, ratio, 0, 0)
-    const style = getComputedStyle(el)
-    const color = (key: string) => style.getPropertyValue('--' + key).trim()
-    const bg = color('bg'),
-      card = color('card'),
-      text = color('text'),
-      accent = color('accent'),
-      red = color('red'),
-      green = color('green'),
-      muted = color('muted')
-    ctx.fillStyle = bg
-    ctx.fillRect(0, 0, w, h)
-    ctx.fillStyle = color('line')
-    for (let x = 12; x < w; x += 24) for (let y = 12; y < h; y += 24) ctx.fillRect(x, y, 1.5, 1.5)
+    const theme = el.closest('[data-theme]')?.getAttribute('data-theme') ?? ''
+    const cached = background.current
+    if (!cached || cached.theme !== theme || cached.ratio !== ratio ||
+        cached.layer.width !== el.width || cached.layer.height !== el.height)
+      background.current = makeBackground(el, ratio, theme)
+    const { layer, colors } = background.current!
+    const { bg, card, text, accent, red, green, muted, amber } = colors
+    ctx.drawImage(layer, 0, 0, w, h)
     function line(a: Point, b: Point, ink: string, dash = false) {
       ctx.strokeStyle = ink
       ctx.lineWidth = 1.6
@@ -185,7 +202,7 @@ export default function TopologyCanvas({ g, target, edit, disconnect, back, full
             a.reconciling ||
             a.telemetry_freshness !== 'FRESH' ||
             (a.rtt_ms ?? 0) > 30
-          ? color('amber')
+          ? amber
           : green
       const hardware = !a.agent_online ? muted : a.device_connected ? green : red
       line(hub, p, state, lost)
@@ -213,8 +230,7 @@ export default function TopologyCanvas({ g, target, edit, disconnect, back, full
         },
       )
     }
-    const url = new URL(g.url)
-    const port = url.port || (url.protocol === 'https:' ? '443' : '80')
+    const port = url ? url.port || (url.protocol === 'https:' ? '443' : '80') : '—'
     for (const n of nodes) {
       const highlighted = [selected, hover].some((v) => v?.id === n.id && v.kind === n.kind)
       if (highlighted || n.kind === 'Ground') {

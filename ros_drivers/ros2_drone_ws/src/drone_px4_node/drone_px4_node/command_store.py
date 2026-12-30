@@ -17,11 +17,13 @@ class VelocityCommand:
 
 
 class CommandStore:
-    def __init__(self, timeout_s: float = 0.3, max_speed_m_s: float = 3.0, max_yaw_rate: float = 1.5):
+    def __init__(self, timeout_s: float = 0.3, max_speed_m_s: float = 3.0, max_yaw_rate: float = 1.5,
+                 max_vertical_speed_m_s: float = 1.0):
         self._lock = threading.Lock()
         self._command = VelocityCommand(received_monotonic=time.monotonic())
         self.timeout_s = timeout_s
         self.max_speed_m_s = max_speed_m_s
+        self.max_vertical_speed_m_s = max_vertical_speed_m_s
         self.max_yaw_rate = max_yaw_rate
 
     def update(self, x: float, y: float, z: float, yaw_rate: float, frame_id: str) -> tuple[bool, str]:
@@ -31,14 +33,10 @@ class CommandStore:
         if not all(map(lambda value: abs(float(value)) < 1000.0, values)):
             return False, "velocity contains an invalid value"
         with self._lock:
-            x = max(-self.max_speed_m_s, min(self.max_speed_m_s, float(x)))
-            y = max(-self.max_speed_m_s, min(self.max_speed_m_s, float(y)))
-            z = max(-self.max_speed_m_s, min(self.max_speed_m_s, float(z)))
-            # Per-axis clamping alone lets a diagonal command reach
-            # sqrt(3) * max_speed_m_s.  Clamp the vector norm as well so the
-            # configured limit is a real speed limit for every client.
+            z = max(-self.max_vertical_speed_m_s, min(self.max_vertical_speed_m_s, float(z)))
+            # 垂直分量单独限速后，再约束三维合速度。
             norm = math.sqrt(x * x + y * y + z * z)
-            if self.max_speed_m_s > 0.0 and norm > self.max_speed_m_s:
+            if norm > self.max_speed_m_s and norm > 0:
                 scale = self.max_speed_m_s / norm
                 x, y, z = x * scale, y * scale, z * scale
             self._command = VelocityCommand(

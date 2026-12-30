@@ -216,7 +216,7 @@ async def serve(channel, read, on_message, *jobs):
     """一个连接的读写和定时任务同生共死，退出时收回所有任务。"""
     async def reader():
         while not channel.closed:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(None if channel.stream else 5):
                 raw = await read()
             msg = channel.receive(raw)
             if msg:

@@ -4,9 +4,10 @@ import json
 import logging
 import os
 import secrets
+import signal
 import sys
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from pydantic import ValidationError
 from websockets.asyncio.server import serve
@@ -57,15 +58,19 @@ asyncio.run(getattr(importlib.import_module(module), name)())
 """
 
 
-async def spawn_component(entrypoint, directory, env):
+async def spawn_component(entrypoint, directory, env, *, start_new_session=False):
     # 取消可能落在系统已创建进程、调用方尚未拿到句柄的窗口。
     spawning = asyncio.create_task(asyncio.create_subprocess_exec(
-        sys.executable, "-c", _BOOT, entrypoint, cwd=directory, env={**os.environ, **env}))
+        sys.executable, "-c", _BOOT, entrypoint, cwd=directory, start_new_session=start_new_session,
+        env={**os.environ, **env}))
     try:
         return await asyncio.shield(spawning)
     except asyncio.CancelledError:
         proc = await spawning
-        if proc.returncode is None:
+        if start_new_session:
+            with suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        elif proc.returncode is None:
             proc.kill()
         await proc.wait()
         raise
@@ -104,6 +109,8 @@ class LocalHost:
             raise ValueError("无效的进程包类型")
         token = secrets.token_urlsafe(32)
         self.tokens[token] = (self.name, run, role, kind, frozenset(provided_capabilities))
+        # 进程创建失败时可能根本不会进入 wait_ready。
+        asyncio.get_running_loop().call_later(60, self.tokens.pop, token, None)
         env = dict(SWARM_LOCAL_ENDPOINT=self.url, SWARM_HOST=self.name, SWARM_RUN_ID=run,
                     SWARM_COMPONENT_ROLE=role, SWARM_LOCAL_TOKEN=token)
         if inputs is None:
@@ -116,6 +123,14 @@ class LocalHost:
         return env
 
     async def wait_ready(self, run, proc, timeout):
+        try:
+            await self._wait_ready(run, proc, timeout)
+        finally:
+            for token, binding in list(self.tokens.items()):
+                if binding[1] == run:
+                    del self.tokens[token]
+
+    async def _wait_ready(self, run, proc, timeout):
         async with asyncio.timeout(timeout):
             while run not in self.ready:
                 if proc.returncode is not None:
@@ -139,6 +154,23 @@ class LocalHost:
             return await ws.close(1008)
         self.clients[run] = ws
         self.trace("bound", run, role)
+        queues = {}
+        workers = []
+
+        async def dispatch(queue):
+            while True:
+                request = await queue.get()
+                try:
+                    await self.on_control(request)
+                except ConnectionClosed:
+                    return
+                except ValueError:
+                    await ws.close(1008)
+                    return
+                except Exception:
+                    logging.exception("本机控制派发失败 %s", request.msg_id)
+                    await self.control_result(request, "REJECTED", error_code=5003)
+
         try:
             await ws.send("READY")
             async for raw in ws:
@@ -179,7 +211,14 @@ class LocalHost:
                     await self.on_telemetry(msg)
                 elif (kind == "main_task" and self.on_control and msg.msg_type in
                       ("control.discrete", "control.stream", "control.resume")):
-                    # 同一连接串行分派，计时包含宿主校验和回调排队。
+                    # 每条连接绑定一个 run。地面离散控制按目标保序，流帧直通。
+                    if self.name == "ground" and msg.msg_type != "control.stream":
+                        if msg.target not in queues:
+                            queues[msg.target] = asyncio.Queue()
+                            workers.append(asyncio.create_task(dispatch(queues[msg.target])))
+                        queues[msg.target].put_nowait(msg)
+                        continue
+                    # 端侧校验 TTL 使用原始接收时间。
                     self.received[run] = received
                     try:
                         await self.on_control(msg)
@@ -222,9 +261,15 @@ class LocalHost:
                         await ws.send(local_refusal(msg, refused).model_dump_json())
                 else:
                     return await ws.close(1008)
+        except (ValidationError, ValueError):
+            await ws.close(1008)
         except ConnectionClosed:
             pass
         finally:
+            for task in workers:
+                task.cancel()
+            if workers:
+                await asyncio.gather(*workers, return_exceptions=True)
             self.ready.discard(run)
             self.clients.pop(run, None)
             self.subscriptions = {x for x in self.subscriptions if x[0] != run}

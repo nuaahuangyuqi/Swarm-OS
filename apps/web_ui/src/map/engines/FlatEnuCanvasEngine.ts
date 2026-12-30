@@ -47,7 +47,20 @@ export class FlatEnuCanvasEngine implements IMapEngine {
   unmount() {
     cancelAnimationFrame(this.frame);
     cancelAnimationFrame(this.flight);
+    this.canvas?.removeEventListener('pointerdown', this.down);
+    this.canvas?.removeEventListener('pointermove', this.move);
+    this.canvas?.removeEventListener('pointerup', this.up);
+    this.canvas?.removeEventListener('pointercancel', this.cancel);
+    this.canvas?.removeEventListener('dblclick', this.double);
+    this.canvas?.removeEventListener('contextmenu', this.context);
+    this.canvas?.removeEventListener('wheel', this.wheel);
     this.canvas?.remove();
+    this.ctx = this.callbacks = this.scene = this.followed = this.drag = this.gridGeometry = undefined;
+    this.hits = [];
+    this.center = { ...origin };
+    this.zoom = 16;
+    this.grid = true;
+    this.frame = this.flight = this.moveAt = 0;
     this.canvas = undefined;
   }
 

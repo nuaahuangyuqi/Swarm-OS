@@ -27,7 +27,7 @@ class Wire(BaseModel):
         # 仅省略旧端不认识的键，保留必填的显式 null。
         return self.model_dump(exclude=self.new_fields if legacy else set())
 
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
 
 class Envelope(Wire):
@@ -132,8 +132,8 @@ class Sample(TimedFrame):
     new_fields = {"flight_health"}
     session_id: str
     sample_seq: int = Field(ge=1)
-    lat_deg: float | None = None
-    lon_deg: float | None = None
+    lat_deg: float | None = Field(None, ge=-90, le=90)
+    lon_deg: float | None = Field(None, ge=-180, le=180)
     rel_alt_m: float
     z_up_m: float | None
     alt_amsl_m: float | None = None
@@ -153,11 +153,17 @@ class Stream(TimedFrame):
     z_mode: Literal["REL_HOME", "SWARM_ENU"] = "REL_HOME"
     context_epoch: int = Field(ge=1)
     run_id: str
-    seq: int
+    seq: int = Field(ge=1)
     mode: Literal["velocity", "position", "l0_raw"]
     frame: Literal["ENU", "BODY_FLU"]
     timestamp_ms: int
     payload: dict
+
+    @model_validator(mode="after")
+    def check_frame(self):
+        if self.mode == "position" and self.frame != "ENU":
+            raise ValueError("位置流只支持 ENU")
+        return self
 
 
 class Command(Wire):

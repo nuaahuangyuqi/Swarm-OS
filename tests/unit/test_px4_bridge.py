@@ -17,7 +17,7 @@ from swarm_agent.adapters.px4_bridge import Px4BridgeAdapter
 from swarm_agent.adapters.sim import SimAdapter
 from swarm_agent.config import load_config
 from swarm_agent.daemon import AgentDaemon
-from swarm_common import Stream
+from swarm_common import Stream, uid
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -86,12 +86,14 @@ def test_ros_mapping(monkeypatch, version):
             return NS(message="ok", **ok)
         return invoke
 
+    ready = True
+
     def client(cls, path):
         def call_async(req):
             future = asyncio.get_running_loop().create_future()
             future.set_result(proxy(path, cls)(**vars(req)))
             return future
-        return NS(call_async=call_async)
+        return NS(call_async=call_async, service_is_ready=lambda: ready)
 
     if version == 1:
         ros = ros1_bridge.mapping(NS(Subscriber=subscribe, Publisher=publisher, ServiceProxy=proxy, Time=NS(now=lambda: 42)))
@@ -99,6 +101,12 @@ def test_ros_mapping(monkeypatch, version):
         ros = ros2_bridge.mapping(NS(create_subscription=lambda c, p, cb, n: subscribe(p, c, cb),
                                      create_publisher=lambda c, p, n: publisher(p, c, n), create_client=client,
                                      get_clock=lambda: NS(now=lambda: NS(to_msg=lambda: 42))))
+    if version == 2:
+        ready = False
+        with pytest.raises(RuntimeError, match="unavailable"):
+            asyncio.run(ros.command("arm", {}))
+        assert not calls
+        ready = True
     topics["/drone/state"](vehicle())
     vector = NS(x=1, y=2, z=3)
     topics["/drone/telemetry/odometry"](NS(pose=NS(pose=NS(position=vector, orientation=NS(w=1, x=0, y=0, z=0))),
@@ -124,6 +132,21 @@ def test_ros_mapping(monkeypatch, version):
         ]:
             assert await ros.command(action, {"altitude_m": 2.5} if action == "takeoff" else {}) == (True, "ok")
             assert calls[-1] == ("/drone/control/" + name, cls, fields)
+        if version == 1:
+            from concurrent.futures import ThreadPoolExecutor
+            import threading
+
+            # 耗尽默认池，hold 和 land 仍应通过独立通道响应。
+            loop = asyncio.get_running_loop()
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+            gate = threading.Event()
+            blocked = loop.run_in_executor(None, gate.wait)
+            try:
+                for action in ("hold", "land"):
+                    assert await asyncio.wait_for(ros.command(action, {}), 1) == (True, "ok")
+            finally:
+                gate.set()
+                await blocked
 
     asyncio.run(scenario())
 
@@ -171,14 +194,21 @@ def test_uds_roundtrip(socket_path):
                 assert sample.rel_alt_m == 2.5 and adapter.in_safe_hold
                 assert not await adapter.execute("arm", {}, 1)
                 assert not requests
+                assert not await adapter.execute("takeoff", {}, 1)
+                assert not requests
                 telemetry.odom["valid"] = True
+                telemetry.updated["odom"] = time.monotonic()
                 healthy = vehicle()
+                healthy.in_air, healthy.flight_phase = False, "ground"
                 healthy.health_known = healthy.armable = healthy.local_position_ok = True
                 telemetry.state(healthy)
                 await until(lambda: adapter.sample("s", 3).flight_health.armable)
                 pending = asyncio.create_task(adapter.execute("takeoff", {"alt_rel_m": 2.5}, 1))
                 await until(lambda: requests)
                 assert requests == [("takeoff", {"altitude_m": 2.5})]
+                healthy.in_air, healthy.flight_phase = True, "airborne"
+                telemetry.state(healthy)
+                await until(lambda: adapter.in_air)
                 assert not await adapter.execute("disarm", {}, 1)
                 assert len(requests) == 1
                 denied = await adapter.execute("arm", {}, 1)
@@ -343,7 +373,10 @@ def test_driver_hold_release_and_disconnect(monkeypatch, version):
 
     def submit(coro):
         future = Future()
-        future.set_result(asyncio.run(coro))
+        try:
+            future.set_result(asyncio.run(coro))
+        except Exception as exc:
+            future.set_exception(exc)
         return future
 
     async def hold():
@@ -353,7 +386,14 @@ def test_driver_hold_release_and_disconnect(monkeypatch, version):
         events.append("stop")
         node._offboard.active = False
 
-    node._connection = NS(system=NS(action=NS(hold=hold)), submit=submit)
+    async def land():
+        events.append("land")
+
+    async def failed_stop():
+        events.append("stop")
+        raise RuntimeError("stop failed")
+
+    node._connection = NS(system=NS(action=NS(hold=hold, land=land)), submit=submit)
     node._snapshot = module.Snapshot(connected=True, flight_phase="airborne")
     node._shutting_down = False
     node._lock = threading.Lock()
@@ -363,12 +403,40 @@ def test_driver_hold_release_and_disconnect(monkeypatch, version):
     for active in (True, False):
         events.clear()
         reply = node._hold(None) if version == 1 else node._hold(None, NS())
-        assert reply.success and events == (["clear", "stop", "hold"] if active else ["clear", "hold"])
+        assert reply.success and events == ["clear", "stop", "hold"]
+    node._offboard.stop = failed_stop
+    events.clear()
+    asyncio.run(node._hold_async())
+    asyncio.run(node._land_async())
+    assert events == ["stop", "hold", "stop", "land"]
+    request = NS(data=False)
+    reply = node._offboard_control(request) if version == 1 else node._offboard_control(request, NS())
+    assert not reply.success and "stop failed" in reply.message
+    node._offboard.stop = stop
     node._offboard.active = True
     node._on_telemetry("armed", False)
     assert not node._offboard.active and events[-1] == "stop"
+    node._snapshot.flight_phase = "taking_off"
+    node._snapshot.in_air = False
+    node._on_telemetry("in_air", True)
+    assert not node._snapshot.in_air
+    node._snapshot.health = NS(is_armable=False, is_local_position_ok=True,
+                               is_global_position_ok=True, is_home_position_ok=True)
+    if version == 2:
+        node._arm_require_global_position = True
+        assert not node._armable(node._snapshot.health)
+    else:
+        node._simulation = False
+        module.rospy.is_shutdown.return_value = False
+        node.state_pub = Mock()
+        node._snapshot.position_velocity_ned = NS(position=NS(down_m=-3))
+        node._publish_state()
+        assert node.state_pub.publish.call_args.args[0].relative_altitude_m == 3
+    node._snapshot.armed = node._snapshot.offboard = True
+    node._snapshot.battery = node._snapshot.euler = node._snapshot.position = NS()
     node._on_connection(False, "disconnected")
-    assert node._snapshot.flight_phase == "" and node._offboard is None
+    assert node._snapshot == module.Snapshot(connected=False, connection_status="disconnected")
+    assert node._offboard is None
 
 
 def daemon_for(path, *, active=True, **settings):
@@ -410,6 +478,7 @@ class FakeDriver:
     def snapshot(self):
         if not self.frozen:
             self.telemetry.state(self.v)
+            self.telemetry.updated.update(odom=time.monotonic(), battery=time.monotonic())
         return self.telemetry.snapshot()
 
     async def command(self, action, params):
@@ -527,7 +596,7 @@ def test_s2_s6_actions(socket_path):
                 v.flight_phase, v.relative_altitude_m = "airborne", 1
                 await asyncio.sleep(0.1)
                 assert d.motion.current
-                v.relative_altitude_m = 2
+                v.relative_altitude_m = 1.95 if flight == 0 else 2
                 await completed()
                 await enter(d)
                 assert await basic("land") == "ACCEPTED"
@@ -535,6 +604,33 @@ def test_s2_s6_actions(socket_path):
                 await completed()
                 assert d.adapter.offboard_state == "OFFBOARD_IDLE" and not d.adapter.control_lost
             assert driver.calls == ["arm", "takeoff", "offboard_start", "land"] * 2
+            await d.adapter.disconnect()
+
+    asyncio.run(scenario())
+
+
+def test_sitl_takeoff_stable_outside_tolerance(socket_path, monkeypatch):
+    from swarm_common import Command, uid
+
+    async def scenario():
+        d = daemon_for(socket_path)
+        driver = FakeDriver()
+        driver.v.in_air = False
+        driver.v.relative_altitude_m = 1.80
+        async with driver.server(socket_path):
+            await connect(d)
+            cmd = Command(cmd_id=uid("cmd"), cmd_seq=1, context_epoch=d.epoch, run_id="r",
+                          capability="control.basic", action="takeoff", params={"alt_rel_m": 2}, timestamp_ms=0)
+            assert (await d.motion.discrete(cmd)).status == "ACCEPTED"
+            driver.v.in_air = True
+            await asyncio.sleep(0.08)
+            # 墙钟跨越 1 小时也不能让 2 秒悬停判据提前满足。
+            monkeypatch.setattr(time, "time_ns", lambda: 3_600_000_000_000_000_000)
+            await asyncio.sleep(0.15)
+            assert d.motion.current
+            await until(lambda: d.motion.current is None, timeout=4)
+            status = reports(d, "control.status")[-1]
+            assert status["status"] == "FAILED" and "1.80 m" in status["message"]
             await d.adapter.disconnect()
 
     asyncio.run(scenario())
@@ -561,6 +657,9 @@ def test_s3_s4_motion_and_coordinates(socket_path):
             odom["vel_enu"][2] = 0
             await asyncio.sleep(0.15)
             assert not d.motion.stream(velocity(d)) and not driver.calls
+            offset, a.offset = a.offset, None
+            assert a.sample("s", 1).z_up_m == 3
+            a.offset = offset
             a.offset.dx_m, a.offset.dy_m, a.offset.dz_m = 4, 5, 6
             a.offset.dyaw_rad = math.pi/2
             sample = a.sample("s", 1)
@@ -594,7 +693,7 @@ def test_s3_s4_motion_and_coordinates(socket_path):
             await enter(d)
             d.motion._interrupt()
             await until(lambda: driver.velocities[-1]["vx"] == driver.velocities[-1]["vy"] == 0)
-            assert a.offboard_state == "OFFBOARD_ACTIVE" and driver.calls.count("offboard_stop") == 1
+            assert a.offboard_state == "OFFBOARD_ACTIVE" and driver.calls.count("offboard_stop") == 2
             await a.disconnect()
 
     asyncio.run(scenario())
@@ -660,6 +759,15 @@ def test_s7_s8_and_position(socket_path, mode, reason):
             await asyncio.sleep(0.12)
             assert [(e["code"], e["severity"]) for e in reports(d)] == [(reason, "CRITICAL")]
             assert driver.calls.count("offboard_start") == 1 and driver.velocities[-1]["vx"] == 0
+            cfg = dict(run_id="next", kind="main_task", grant_control=True,
+                       package_id="central", version="1", manifest_hash="hash")
+            assert (await d.start(cfg))["status"] == "REJECTED"
+            v.flight_mode, v.offboard, v.failsafe = "HOLD", False, False
+            v.armed, v.in_air, v.landed, v.local_position_ok = False, False, True, True
+            v.flight_phase = "ground"
+            await until(lambda: not d.adapter.armed)
+            assert (await d.start(cfg))["status"] == "READY"
+            assert d.active == "next" and not d.adapter.safety_fault
             await d.adapter.disconnect()
 
     asyncio.run(scenario())
@@ -803,8 +911,13 @@ def test_idle_bridge_reconnect(socket_path):
             await until(lambda: d.snapshot().device_connected)
             assert d.snapshot().control_state == "IDLE"
             driver.v.flight_mode = "POSCTL"
-            await until(lambda: d.adapter.takeover_seen)
+            await until(lambda: d.adapter.rc_override)
+            assert not d.adapter.takeover_seen
             assert reports(d)[-1]["severity"] == "CRITICAL" and d.snapshot().control_state == "IDLE"
+            assert not await d.adapter.emergency_hold()
+            driver.v.flight_mode = "HOLD"
+            await until(lambda: not d.adapter.rc_override)
+            assert await d.adapter.emergency_hold()
             await d.adapter.disconnect()
 
     asyncio.run(scenario())
@@ -832,3 +945,282 @@ def test_offboard_grace_does_not_delay_safety(socket_path, reason):
             await d.adapter.disconnect()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_driver_axes_and_offboard_races(monkeypatch, version):
+    import importlib.util
+    from unittest.mock import AsyncMock
+
+    root = ROOT / f"ros_drivers/ros{version}_drone_ws/src/drone_px4_node/drone_px4_node"
+
+    def load(name):
+        spec = importlib.util.spec_from_file_location("driver." + name, root / (name + ".py"))
+        module = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, module)
+        spec.loader.exec_module(module)
+        return module
+
+    transform = load("frame_transform")
+    for yaw, forward, right in [(0, 2, 1), (90, 1, -2), (180, -2, -1), (-90, -1, 2)]:
+        for sign in (-1, 1):
+            v = transform.ros_odom_to_mavsdk_body(sign, 2 * sign, 3, 0, yaw)
+            assert (v.forward_m_s, v.right_m_s, v.down_m_s) == pytest.approx((sign*forward, sign*right, -3))
+    monkeypatch.setitem(sys.modules, "mavsdk.offboard", NS(VelocityBodyYawspeed=Mock()))
+    stream_class = load("offboard_stream").OffboardStream
+
+    async def scenario():
+        gate = asyncio.Event()
+        rpc = NS(start=AsyncMock(side_effect=gate.wait), stop=AsyncMock(), set_velocity_body=AsyncMock())
+        cmd = NS(frame_id="base_link", x=0, y=0, z=0, yaw_rate=0)
+        stream = stream_class(NS(offboard=rpc), NS(get=lambda: (cmd, True)), lambda: 0)
+        start = asyncio.create_task(stream.start())
+        await until(lambda: rpc.start.await_count)
+        stop = asyncio.create_task(stream.stop())
+        await asyncio.sleep(0)
+        gate.set()
+        with pytest.raises(RuntimeError, match="superseded"):
+            await start
+        await stop
+        assert not stream.active and rpc.stop.await_count == 1
+        await stream.start()
+        rpc.stop.side_effect = RuntimeError("stop failed")
+        with pytest.raises(RuntimeError, match="stop failed"):
+            await stream.stop()
+        rpc.stop.side_effect = None
+        await stream.stop()
+        await stream.start()
+        rpc.set_velocity_body.side_effect = RuntimeError("setpoint failed")
+        await until(lambda: rpc.stop.await_count == 4)
+        assert not stream.active
+        rpc.set_velocity_body.side_effect = None
+        await stream.start()
+        rpc.set_velocity_body.side_effect = RuntimeError("zero failed")
+        await stream.stop()
+        assert not stream.active and rpc.stop.await_count == 5
+
+    asyncio.run(scenario())
+
+
+def test_uds_serial_writes_and_disconnect_stop(socket_path, monkeypatch):
+    async def scenario():
+        d = daemon_for(socket_path, stable_airborne_s=0.05)
+        driver = FakeDriver()
+        draining = set()
+        collisions = []
+        drain = asyncio.StreamWriter.drain
+
+        async def slow(writer):
+            if writer in draining:
+                collisions.append(writer)
+            draining.add(writer)
+            try:
+                await asyncio.sleep(0.012)
+                await drain(writer)
+            finally:
+                draining.discard(writer)
+
+        monkeypatch.setattr(asyncio.StreamWriter, "drain", slow)
+        async with driver.server(socket_path):
+            await connect(d)
+            replies = await asyncio.gather(*(d.adapter.execute("hold", {}, i) for i in range(12)))
+            assert all(replies) and not collisions
+            await enter(d)
+            await d.adapter.disconnect()
+            await until(lambda: "offboard_stop" in driver.calls)
+            assert driver.velocities[-1] == dict(type="cmd_vel", frame_id="base_link",
+                                                 vx=0, vy=0, vz=0, yaw_rate=0)
+            assert not collisions
+
+    asyncio.run(scenario())
+
+
+def test_px4_emergency_and_backpressure(socket_path, monkeypatch):
+    async def scenario():
+        d = daemon_for(socket_path, stable_airborne_s=0.05)
+        driver = FakeDriver()
+        request = NS(cmd_id=uid("cmd"), action="hold")
+        async with driver.server(socket_path):
+            await connect(d)
+            await enter(d)
+            transport = d.adapter._writer.transport
+            with monkeypatch.context() as patch:
+                patch.setattr(transport, "get_write_buffer_size", lambda: transport.get_write_buffer_limits()[1])
+                assert not d.motion.stream(velocity(d))
+            assert (await d.emergency(request)).status == "ACCEPTED"
+            assert driver.calls == ["offboard_start", "hold"]
+            await d.adapter.disconnect()
+            assert (await d.emergency(request)).status == "REJECTED"
+
+    asyncio.run(scenario())
+
+
+def test_px4_late_basic_ack(socket_path):
+    async def scenario():
+        driver = FakeDriver()
+        adapter = adapter_for(socket_path)
+        gate = asyncio.Event()
+        driver.v.in_air = False
+        driver.gates.update(takeoff=gate, land=gate)
+        async with driver.server(socket_path):
+            await adapter.connect()
+            await until(lambda: adapter.device_connected)
+            asyncio.get_running_loop().call_later(6, gate.set)
+            replies = await asyncio.gather(adapter.execute("takeoff", {"alt_rel_m": 2}, 1),
+                                           adapter.execute("land", {}, 2))
+            assert all(replies)
+            await adapter.disconnect()
+
+    asyncio.run(scenario())
+
+
+def test_px4_monitor_preemption_and_failsafe(socket_path):
+    from swarm_common import Command
+
+    async def scenario():
+        d = daemon_for(socket_path, stable_airborne_s=0.05)
+        driver = FakeDriver()
+        driver.v.in_air = False
+        driver.v.flight_phase = "taking_off"
+        async with driver.server(socket_path):
+            await connect(d)
+            cmd = Command(cmd_id=uid("cmd"), cmd_seq=1, context_epoch=d.epoch, run_id="r",
+                          capability="control.basic", action="takeoff", params={"alt_rel_m": 2}, timestamp_ms=0)
+            assert (await d.motion.discrete(cmd)).status == "ACCEPTED"
+            token = d.motion.motion_token
+            assert not d.motion.stream(velocity(d))
+            driver.v.in_air = True
+            driver.v.flight_phase = "airborne"
+            await until(lambda: d.adapter.can_stream(velocity(d)))
+            for value in [100, float("nan"), "bad", None]:
+                assert not d.motion.stream(velocity(d, vx_mps=value))
+            assert d.motion.motion_token == token and d.motion.source == "control.basic:takeoff"
+            driver.v.failsafe_known = driver.v.failsafe = True
+            await until(lambda: not d.active)
+            result = reports(d, "control.status")[-1]
+            assert result["status"] == "FAILED" and result["message"] == "飞控保护已触发"
+            await d.adapter.disconnect()
+
+    asyncio.run(scenario())
+
+
+def test_real_height_tolerance_and_landed_drift(socket_path):
+    from swarm_common import Command
+
+    async def scenario():
+        cfg = load_config(ROOT / "configs/agent_px4.example.yaml")
+        cfg.source_type = "real"
+        cfg.adapter_config.update(bridge_socket=socket_path, takeoff_tolerance_m=0.2)
+        d = AgentDaemon(cfg)
+        d.schedule.active = "r"
+        d.schedule.running_since = time.monotonic()
+        d.motion.grant()
+        statuses = []
+        d.motion.on_status = lambda item, local: statuses.append(item.status)
+        driver = FakeDriver()
+        driver.v.in_air = False
+        async with driver.server(socket_path):
+            await connect(d)
+            for action, alt in [("takeoff", 1.85), ("land", 0.25)]:
+                cmd = Command(cmd_id=uid("cmd"), cmd_seq=1, context_epoch=d.epoch, run_id="r",
+                              capability="control.basic", action=action,
+                              params={"alt_rel_m": 2} if action == "takeoff" else {}, timestamp_ms=0)
+                assert (await d.motion.discrete(cmd)).status == "ACCEPTED"
+                driver.v.relative_altitude_m = alt
+                driver.v.in_air = action == "takeoff"
+                if action == "land":
+                    driver.v.flight_phase, driver.v.landed, driver.v.in_air = "ground", True, False
+                await until(lambda: d.motion.current is None)
+            assert statuses == ["SUCCEEDED", "SUCCEEDED"]
+            await d.adapter.disconnect()
+
+    asyncio.run(scenario())
+
+
+def test_bridge_start_sigterm(tmp_path):
+    import os
+    import subprocess
+
+    for name in ("roslaunch", "python3"):
+        child = tmp_path / name
+        child.write_text('#!/bin/bash\necho $$ > "$TRACE/' + name + '.pid"\nexec sleep 30\n')
+        child.chmod(0o700)
+    env = dict(os.environ, ROS_VERSION="1", TRACE=str(tmp_path), PATH=f"{tmp_path}:" + os.environ["PATH"])
+    parent = subprocess.Popen(["bash", "ros_drivers/bridges/start.sh", "unused", "unused"],
+                              cwd=ROOT, env=env, start_new_session=True)
+    try:
+        for _ in range(100):
+            if all((tmp_path / (name + ".pid")).exists() for name in ("roslaunch", "python3")):
+                break
+            time.sleep(0.02)
+        children = [int(f.read_text()) for f in tmp_path.glob("*.pid")]
+        assert len(children) == 2 and parent.poll() is None
+        parent.terminate()
+        assert parent.wait(timeout=3) == 143
+        for pid in children:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait()
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_velocity_limits(version):
+    import math
+    import runpy
+
+    path = ROOT / f"ros_drivers/ros{version}_drone_ws/src/drone_px4_node/drone_px4_node/command_store.py"
+    store = runpy.run_path(str(path))["CommandStore"](max_speed_m_s=2, max_vertical_speed_m_s=0.5)
+    for z in (3, -3):
+        assert store.update(2, 2, z, 0, "odom")[0]
+        cmd, fresh = store.get()
+        assert fresh and math.hypot(cmd.x, cmd.y, cmd.z) == pytest.approx(2)
+        assert abs(cmd.z) <= 0.5
+        store.update(0, 0, z, 0, "odom")
+        assert store.get()[0].z == math.copysign(0.5, z)
+
+
+def test_sensor_expiry_and_orientation():
+    data = Telemetry()
+    state = vehicle()
+    data.state(state)
+    vector = NS(x=0, y=0, z=0)
+    quat = NS(w=0, x=0, y=0, z=0)
+    msg = NS(pose=NS(pose=NS(position=vector, orientation=quat)), twist=NS(twist=NS(linear=vector)))
+    data.odometry(msg)
+    assert not data.snapshot()["odom"]["valid"]
+    quat.w = 1
+    for disconnect in (False, True):
+        data.odometry(msg)
+        data.fix(NS(status=NS(status=0), latitude=39, longitude=116, altitude=12))
+        data.charge(NS(percentage=0.5))
+        names = ("odom", "gps", "battery")
+        assert all(data.snapshot()[name]["valid"] for name in names)
+        if disconnect:
+            state.connected = False
+            data.state(state)
+        else:
+            for name in names:
+                data.updated[name] -= 2
+        assert not any(data.snapshot()[name]["valid"] for name in names)
+
+
+def test_vision_waits_for_ned(monkeypatch):
+    import importlib.util
+
+    for name in ("mavsdk", "nav_msgs.msg", "rclpy.node", "std_srvs.srv", "driver.vision_transform", "numpy"):
+        monkeypatch.setitem(sys.modules, name, Mock())
+    path = ROOT / "ros_drivers/ros2_drone_ws/src/drone_px4_node/drone_px4_node/vision_bridge.py"
+    spec = importlib.util.spec_from_file_location("driver.vision_bridge", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    bridge = module.VisionBridge.__new__(module.VisionBridge)
+    bridge._snapshot = lambda: NS(connected=True, quaternion=NS(), health=NS(is_local_position_ok=True),
+                                  position_velocity_ned=None)
+    bridge._require_landed = False
+    bridge._alignment_position_mode = "px4"
+    bridge._log_waiting = Mock()
+    bridge._try_align(NS())
+    bridge._log_waiting.assert_called_once()

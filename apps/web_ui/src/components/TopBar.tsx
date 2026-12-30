@@ -1,8 +1,12 @@
 import { useEffect, useState } from 'react'
-import type { Config } from '../api/client'
+import { groundUrl, canRestResume, type Config } from '../api/client'
 import type { Ground } from '../api/useGround'
 
-export function Land({ send, disabled }: { send: () => void; disabled: boolean }) {
+export function Land({ send, disabled, onConfirmStart }: {
+  send: () => void
+  disabled: boolean
+  onConfirmStart?: () => void
+}) {
   const [until, arm] = useState(0)
   const [left, count] = useState(0)
   useEffect(() => {
@@ -24,6 +28,7 @@ export function Land({ send, disabled }: { send: () => void; disabled: boolean }
           count(0)
           send()
         } else {
+          onConfirmStart?.()
           arm(Date.now() + 3000)
           count(3)
         }
@@ -36,6 +41,8 @@ export function Land({ send, disabled }: { send: () => void; disabled: boolean }
 
 export default function TopBar({
   g,
+  locked,
+  stopManual,
   config,
   connect,
   mission,
@@ -43,6 +50,8 @@ export default function TopBar({
   toggleTheme,
 }: {
   g: Ground
+  locked: boolean
+  stopManual: () => void
   config: Config
   connect: (c: Config) => void
   mission: () => void
@@ -51,8 +60,11 @@ export default function TopBar({
 }) {
   const [open, setOpen] = useState(false)
   const online = g.agents.filter((a) => a.agent_online)
-  const held = online.filter((a) => a.control_state === 'HOLDING')
-  const all = (action: 'land' | 'hold') => Promise.all(online.map((a) => g.emergency(a.agent_id, action)))
+  const held = online.filter((a) => canRestResume(g.run, a))
+  const all = (action: 'land' | 'hold') => {
+    stopManual()
+    return Promise.all(online.map((a) => g.emergency(a.agent_id, action)))
+  }
   return (
     <>
       <header>
@@ -61,7 +73,14 @@ export default function TopBar({
             <span>S</span>
             SwarmOS
           </strong>
-          <button className={'pill ' + (g.ready ? 'good' : 'amber')} onClick={() => setOpen(!open)}>
+          <button
+            className={'pill ' + (g.ready ? 'good' : 'amber')}
+            disabled={locked}
+            onClick={() => {
+              if (!open) stopManual()
+              setOpen(!open)
+            }}
+          >
             ● {g.connection} ⌄
           </button>
           <span className="muted">
@@ -88,6 +107,7 @@ export default function TopBar({
           <Land
             key={online.map((a) => a.agent_id + a.context_epoch).join() + g.run?.run_id}
             disabled={!online.length}
+            onConfirmStart={stopManual}
             send={() => all('land')}
           />
         </div>
@@ -99,15 +119,8 @@ export default function TopBar({
           onSubmit={(e) => {
             e.preventDefault()
             const form = new FormData(e.currentTarget)
-            const url = new URL(String(form.get('url')))
-            if (
-              !['http:', 'https:'].includes(url.protocol) ||
-              url.username ||
-              url.password ||
-              url.pathname !== '/' ||
-              url.search ||
-              url.hash
-            )
+            const url = groundUrl(String(form.get('url')))
+            if (!url)
               return g.notify('请输入 http 或 https 的 Ground 根地址')
             connect({ url: url.origin, token: String(form.get('token')) })
           }}

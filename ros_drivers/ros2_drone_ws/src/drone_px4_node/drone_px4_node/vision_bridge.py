@@ -275,7 +275,7 @@ class VisionBridge:
         # opt-in for setups where the EKF position is known to be valid.
         use_px4_position = self._alignment_position_mode == "px4"
         if use_px4_position:
-            if not position_ok:
+            if not position_ok or snapshot.position_velocity_ned is None:
                 self._log_waiting(now, "PX4 has no valid local position")
                 return
             velocity = snapshot.position_velocity_ned.velocity

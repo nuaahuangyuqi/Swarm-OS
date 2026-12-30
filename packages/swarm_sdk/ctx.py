@@ -76,4 +76,5 @@ class RunContext:
         point = LocalENUPoint(x_e_m=x_e_m, y_n_m=y_n_m)
         lat = self._origin.lat_deg + math.degrees(point.y_n_m / north)
         lon = self._origin.lon_deg + math.degrees(point.x_e_m / east)
-        return lat, (lon + 180) % 360 - 180
+        result = WGS84Point(lat_deg=lat, lon_deg=(lon + 180) % 360 - 180)
+        return result.lat_deg, result.lon_deg

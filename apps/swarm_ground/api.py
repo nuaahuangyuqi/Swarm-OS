@@ -11,6 +11,9 @@ from starlette.exceptions import HTTPException
 from swarm_common import AgentID, Wire
 from swarm_common.models import PrimitiveActivate
 
+from .config import validate_token
+from .scheduler import TERMINAL
+from .manual import PACKAGE, mount_manual
 from .preflight import GroundError
 
 
@@ -23,9 +26,7 @@ class DeviceUpdate(Wire):
     @field_validator("device_token")
     @classmethod
     def valid_token(cls, value):
-        if not value or not value.strip() or not value.isascii():
-            raise ValueError("需要非空 ASCII 凭据")
-        return value
+        return validate_token(value)
 
     @model_validator(mode="after")
     def nonempty(self):
@@ -47,6 +48,13 @@ class Start(Wire):
     participants: list[AgentID]
     inputs: dict | None = None
     enu_origin: dict | None = None
+
+    @field_validator("package_id")
+    @classmethod
+    def regular_package(cls, value):
+        if value == PACKAGE:
+            raise ValueError("请通过单机控制申请")
+        return value
 
 
 class Reason(Wire):
@@ -174,6 +182,9 @@ def mount(ground):
 
     @api.post("/runs/{run_id}/stop")
     async def stop(run_id: str, body: Reason = Reason()):
+        run = scheduler.current_main_run
+        if run and run.run_id == run_id and run.package_id == PACKAGE and run.status not in TERMINAL:
+            raise GroundError(5001, "请在单机面板释放控制权或使用安全控制")
         return await scheduler.stop(run_id, body.reason, wait=False)
 
     @api.post("/agents/{agent_id}/emergency")
@@ -187,7 +198,8 @@ def mount(ground):
         run = scheduler.current_main_run
         if (node.sync and node.sync.control_state == "DETACHED") or (node.latest and node.latest["rc_override"]):
             raise GroundError(2004, "已脱离控制或飞手接管", control_state=node.sync.control_state if node.sync else None)
-        if not run or run.status != "RUNNING" or (body.run_id is not None and body.run_id != run.run_id):
+        if (not run or run.package_id == PACKAGE or run.status != "RUNNING"
+                or (body.run_id is not None and body.run_id != run.run_id)):
             raise GroundError(6001, "当前设备未获本任务授权")
         result = await link.command(agent_id, run, "control.basic", "resume", {})
         if result.outcome == "REJECTED":
@@ -198,8 +210,13 @@ def mount(ground):
 
     @api.post("/agents/{agent_id}/primitives")
     async def primitive(agent_id: AgentID, body: PrimitiveActivate):
-        device(agent_id)
-        reply = await link.rpc(agent_id, "primitive.activate", None, **body.model_dump())
+        async with scheduler.lock:
+            node = device(agent_id)
+            if node.conflict or agent_id in link.state.cleaning:
+                raise GroundError(2003, "设备冲突或正在清理")
+            if scheduler.uses_device(agent_id):
+                raise GroundError(5001, "设备已被任务占用")
+            reply = await link.rpc(agent_id, "primitive.activate", None, **body.model_dump())
         if reply["status"] != "ACCEPTED":
             raise GroundError(reply.get("error_code") or 5003, "原语切换失败")
         return dict(agent_id=agent_id, status=reply["status"], effective_capabilities=reply["effective_capabilities"])
@@ -210,5 +227,6 @@ def mount(ground):
         ground.server.clear_conflict(agent_id)
         return dict(agent_id=agent_id, conflict_cleared=True)
 
+    mount_manual(ground)
     app.include_router(api)
     app.websocket("/ws/ui")(ground.store.observe)

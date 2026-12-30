@@ -3,7 +3,7 @@ device_id: "dev-sim01"
 # 真实 token 仅写入本地 configs/agent.yaml（已被 .gitignore 忽略）
 device_token: "replace-with-agent01-token"
 source_type: "sim"            # "sim" | "real"
-adapter_type: "sim"           # "sim" | "ros1" | "ros2" | "mavlink" | "tello"
+adapter_type: "sim"           # "sim" | "px4_bridge"
 ground_url: "ws://127.0.0.1:8765"
 tls_ca_cert: null
 local_frame_offset: null

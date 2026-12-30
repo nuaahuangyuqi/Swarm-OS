@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 from concurrent.futures import TimeoutError
 from dataclasses import dataclass
@@ -46,6 +47,7 @@ class DronePx4Node:
     def __init__(self) -> None:
         uri = str(rospy.get_param("~connection_uri", "udpin://0.0.0.0:14540"))
         timeout = float(rospy.get_param("~command_timeout_s", 0.3))
+        max_vertical = float(rospy.get_param("~max_vertical_speed_m_s", 1.0))
         max_speed = float(rospy.get_param("~max_speed_m_s", 3.0))
         max_yaw = float(rospy.get_param("~max_yaw_rate_rad_s", 1.5))
         self._simulation = bool(rospy.get_param("~simulation", False))
@@ -57,7 +59,7 @@ class DronePx4Node:
 
         self._lock = threading.Lock()
         self._snapshot = Snapshot()
-        self._commands = CommandStore(timeout, max_speed, max_yaw)
+        self._commands = CommandStore(timeout, max_speed, max_yaw, max_vertical)
         self._connection = MavsdkConnection(uri, self._on_telemetry, self._on_connection)
         self._offboard = None
         self._shutting_down = False
@@ -85,10 +87,11 @@ class DronePx4Node:
         if self._shutting_down:
             return
         with self._lock:
-            self._snapshot.connected = connected
-            self._snapshot.connection_status = status
-            if not connected:
-                self._snapshot.flight_phase = ""
+            if connected:
+                self._snapshot.connected = True
+                self._snapshot.connection_status = status
+            else:
+                self._snapshot = Snapshot(connected=False, connection_status=status)
         if connected:
             rospy.loginfo("%s", status)
             if self._connection.system and self._offboard is None:
@@ -107,8 +110,8 @@ class DronePx4Node:
             if name == "armed":
                 self._snapshot.armed = bool(value)
             elif name == "in_air":
-                self._snapshot.in_air = bool(value)
-                if self._snapshot.flight_phase not in ("taking_off", "landing"):
+                if not self._snapshot.flight_phase:
+                    self._snapshot.in_air = bool(value)
                     self._snapshot.landed = not bool(value)
             elif name == "landed_state":
                 self._snapshot.flight_phase = {
@@ -223,9 +226,16 @@ class DronePx4Node:
         success, message = self._result(future, timeout=8.0)
         return TriggerResponse(success=success, message=message)
 
-    async def _land_async(self):
+    async def _stop_before_protection(self):
+        # 等待在途启动失效。退控失败也必须继续请求飞控悬停或降落。
         if self._offboard:
-            await self._offboard.stop()
+            try:
+                await self._offboard.stop()
+            except Exception as exc:
+                rospy.logwarn("could not stop offboard before protective action: %s", exc)
+
+    async def _land_async(self):
+        await self._stop_before_protection()
         await self._connection.system.action.land()
 
     def _hold(self, _request):
@@ -238,8 +248,7 @@ class DronePx4Node:
         system = self._connection.system
         if not self._snapshot.connected or system is None:
             raise RuntimeError("PX4 is not connected")
-        if self._offboard and self._offboard.active:
-            await self._offboard.stop()
+        await self._stop_before_protection()
         await system.action.hold()
 
     def _offboard_control(self, request):
@@ -295,7 +304,13 @@ class DronePx4Node:
         message.home_position_ok = bool(health.is_home_position_ok) if health else False
         message.flight_mode = snapshot.flight_mode
         message.status = snapshot.connection_status
-        message.relative_altitude_m = float(snapshot.position.relative_altitude_m) if snapshot.position else 0.0
+        if (self._simulation and snapshot.position and health and health.is_home_position_ok
+                and math.isfinite(snapshot.position.relative_altitude_m)):
+            message.relative_altitude_m = float(snapshot.position.relative_altitude_m)
+        elif snapshot.position_velocity_ned and health and health.is_local_position_ok:
+            message.relative_altitude_m = -float(snapshot.position_velocity_ned.position.down_m)
+        else:
+            message.relative_altitude_m = float(snapshot.position.relative_altitude_m) if snapshot.position else 0.0
         self.state_pub.publish(message)
 
     def _publish_telemetry(self, _event=None) -> None:
@@ -319,6 +334,8 @@ class DronePx4Node:
             if snapshot.quaternion:
                 q = mavsdk_quaternion_to_ros(snapshot.quaternion)
                 odom.pose.pose.orientation.w, odom.pose.pose.orientation.x, odom.pose.pose.orientation.y, odom.pose.pose.orientation.z = q
+            else:
+                odom.pose.pose.orientation.w = 1.0
             self.odom_pub.publish(odom)
         if snapshot.position:
             gps = NavSatFix()

@@ -1,4 +1,4 @@
-"""单事件循环调度。锁只覆盖预检和建 Run，网络和进程等待都在锁外。"""
+"""单事件循环调度。启动预检与建 Run 共用原语切换锁，启动阶段的网络和进程等待在锁外。"""
 import asyncio
 import logging
 import time
@@ -10,6 +10,7 @@ from swarm_common.states import evaluate_run_status
 from swarm_comm.route import Router
 
 from .link import now_ms
+from .manual import PACKAGE as MANUAL_PACKAGE
 from .preflight import GroundError, preflight
 from .supervisor import GroundProcessSupervisor
 
@@ -38,6 +39,7 @@ class RunScheduler:
         self.lock = asyncio.Lock()
         self.current_main_run = None
         self.active_services = {}
+        self.service_grace = {}
         self.ended_services = deque(maxlen=128)
         self.terminal_status = {}
         self.epochs = {}
@@ -101,8 +103,9 @@ class RunScheduler:
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
-            if not task.cancelled():
-                if run.status == "STARTING":
+            if asyncio.current_task().cancelling() or not task.cancelled():
+                # 手动任务没有独立的 REST 停止入口，浏览器消失时不能遗留授权。
+                if run.status == "STARTING" or package_id == MANUAL_PACKAGE:
                     self.finish(run, "STOPPED")
                 raise
         if run.run_id in self.stopping:
@@ -167,6 +170,9 @@ class RunScheduler:
                     nodes["ground"] = self.ground_node
                 self.link.server.router = Router(nodes, key)
             run.status = "RUNNING"
+            if not main:
+                # READY 可越过较早的状态快照。首帧确认前最多等两个同步周期。
+                self.service_grace[key] = {name: time.monotonic() + 2 for name in run.participants}
             for item in run.instances.values():
                 if item.status == "STARTING":
                     item.status = "RUNNING"
@@ -195,10 +201,15 @@ class RunScheduler:
         key = run.run_id
         if key in self.stopping:
             return self.stopping[key]
+        if status == "STOPPED" and key in self.link.emergencies:
+            # 等所有 P0 回执结算，再由最后一个急停请求统一撤权。
+            self.link.emergencies[key]["stop"] = True
+            return
         # 服务可能先收到实例 FAILED 再收到启动拒绝，统一在终结处报告一次。
         if run.kind == "service" and run.status == "STARTING" and status == "FAILED":
             self.link.store.event(dict(code="START_FAILED", severity="ERROR", run_id=key,
                                        message="服务启动失败", error_code=3003))
+        self.link.clear_sequences(run_id=key)
         starting = self.starting.pop(key, None)
         if starting and starting != asyncio.current_task():
             starting.cancel()
@@ -208,6 +219,7 @@ class RunScheduler:
             self.link.reconcile(run)
         elif status != "STOPPED":
             self.active_services.pop(key, None)
+            self.service_grace.pop(key, None)
             self.ended_services.append(key)
         self.lost_since.pop(key, None)
         for host in run.instances:
@@ -249,12 +261,17 @@ class RunScheduler:
             self.stopping.pop(run.run_id)
             if run.run_id in self.supervisor.children:
                 raise RuntimeError("地面进程未回收，保留 STOPPING")
-            if run.kind == "service":
-                self.active_services.pop(run.run_id, None)
-                self.ended_services.append(run.run_id)
-            run.status = "STOPPED"
-            run.ended_at_ms = now_ms()
-            self.event(run)
+            self._stopped(run)
+
+    def _stopped(self, run):
+        self.link.clear_sequences(run_id=run.run_id)
+        if run.kind == "service":
+            self.active_services.pop(run.run_id, None)
+            self.service_grace.pop(run.run_id, None)
+            self.ended_services.append(run.run_id)
+        run.status = "STOPPED"
+        run.ended_at_ms = now_ms()
+        self.event(run)
 
     async def stop(self, key, reason="", *, wait=True):
         run = self.find(key)
@@ -265,7 +282,12 @@ class RunScheduler:
         if run.status not in TERMINAL:
             cleanup = self.finish(run, "STOPPED", reason)
             if wait:
-                await asyncio.shield(cleanup)
+                group = self.link.emergencies.get(key)
+                if group:
+                    await group["done"].wait()
+                    cleanup = self.stopping.get(key)
+                if cleanup:
+                    await asyncio.shield(cleanup)
         return run if wait else dict(run_id=key, status=run.status)
 
     def recover_services(self, name):
@@ -280,7 +302,7 @@ class RunScheduler:
                 run.component_hashes["agent"] = info["component_hashes"]["agent"]
                 run.status = "RUNNING"
                 self.active_services[key] = run
-            if (run.package_id == info["package_id"]
+            if (run.status == "RUNNING" and run.package_id == info["package_id"]
                     and run.component_hashes["agent"] == info["component_hashes"]["agent"]):
                 run.participants.setdefault(name, RunParticipant(agent_id=name, status="ACTIVE")).status = "ACTIVE"
                 run.instances.setdefault(name, slot(name)).status = "RUNNING"
@@ -310,6 +332,10 @@ class RunScheduler:
     def exited(self, run, code):
         item = run.instances["ground"]
         item.status = "STOPPED" if item.status == "STOPPING" else "FAILED" if code else "SUCCEEDED"
+        # 回收超时后 monitor 仍会通知退出。急停等待回执期间不得提前释放主任务锁。
+        if (run.status == "STOPPING" and run.run_id not in self.stopping
+                and run.run_id not in self.link.emergencies and run.run_id not in self.supervisor.children):
+            self._stopped(run)
         item.updated_at_ms = now_ms()
         if run.status == "STARTING":
             self.finish(run, "FAILED")
@@ -327,11 +353,17 @@ class RunScheduler:
             if item.status == "FAILED" or (run.status == "STARTING" and item.status == "SUCCEEDED"):
                 self.finish(run, "FAILED")
 
-    def check_services(self, name):
+    def check_services(self, name, reconnect=False):
         # 同机其他服务的快照不能替代本服务。重连后也要识别离线期间消失的实例。
         for key, service in list(self.active_services.items()):
-            if (service.status == "RUNNING" and name in service.instances
-                    and (name, key) not in self.link.state.service_instances):
+            if service.status != "RUNNING" or name not in service.instances:
+                continue
+            grace = self.service_grace.get(key, {})
+            present = (name, key) in self.link.state.service_instances
+            if not present and not reconnect and time.monotonic() < grace.get(name, 0):
+                continue
+            grace.pop(name, None)
+            if not present:
                 service.instances[name].status = "FAILED"
                 self.finish(service, "FAILED")
 
@@ -352,6 +384,8 @@ class RunScheduler:
         if run.status in TERMINAL or run.status == "STOPPING":
             if item and item.status == "STOPPING" and node.name not in self.link.state.cleaning:
                 item.status = "STOPPED"
+            return
+        if run.status == "STARTING" and state.active_run_id != run.run_id:
             return
         if state.active_run_id == run.run_id and state.control_state in ("ACTIVE", "HOLDING"):
             self.participant(run, node.name, state.control_state)

@@ -1,6 +1,7 @@
 """每个算法进程对应一个本机连接，只有读协程接收 WebSocket 消息。"""
 import asyncio
 import json
+import logging
 import os
 import signal
 import threading
@@ -58,6 +59,7 @@ class SwarmSDK:
         self.events = EventQueue(self)
         self.control = Control(self)
         self.previous_signal = None
+        self.ws = None
         self.reader = None
         self.pending = {}
         self.comm = Comm(self)
@@ -129,7 +131,8 @@ class SwarmSDK:
     async def __aexit__(self, *exc):
         self._stop()
         await self.ws.close()
-        await self.reader
+        self.reader.cancel()
+        await asyncio.gather(self.reader, return_exceptions=True)
 
     async def _read(self):
         try:
@@ -159,9 +162,22 @@ class SwarmSDK:
                     self.control.update(msg.sender, ControlStatus.model_validate(msg.payload))
                     continue
                 if msg.msg_type == "event.push":
-                    event = SystemEvent.model_validate(msg.payload)
+                    try:
+                        event = SystemEvent.model_validate(msg.payload)
+                    except ValueError:
+                        logging.warning("1001 INVALID_SCHEMA: event.push %s", msg.msg_id)
+                        continue
                     if msg.sender != self.host or event.run_id not in (None, self.run_id):
                         raise ValueError("事件绑定不匹配")
+                    detail = event.detail
+                    if not isinstance(detail, dict) or (
+                            event.code == "PARTICIPANT_STATE_CHANGED" and
+                            not all(isinstance(detail.get(k), str) for k in ("agent_id", "status"))) or (
+                            event.code == "CAPABILITY_LOST" and
+                            (not isinstance(detail.get("tags"), list) or
+                             not all(isinstance(tag, str) for tag in detail["tags"]))):
+                        logging.warning("1001 INVALID_SCHEMA: event.push.detail %s", msg.msg_id)
+                        continue
                     if event.code == "PARTICIPANT_STATE_CHANGED":
                         self.control.participant(event.detail["agent_id"], event.detail["status"])
                     elif event.code == "CAPABILITY_LOST":

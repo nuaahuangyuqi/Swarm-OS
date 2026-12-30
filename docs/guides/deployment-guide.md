@@ -223,15 +223,23 @@ python -m swarm_agent  --config configs/agent02.example.yaml
 **强烈建议：** 路由器给两台机器**固定 IP**（DHCP 静态绑定），否则重启后 IP 变了，所有配置都要改。地面机尽量接网线，且两机在**同一个网段**（如都是 `192.168.1.x`）。路由器若开了「AP/客户端隔离」，机器之间互相不通，需要关闭。
 
 ### 3.2　连通性自测
-在地面机上：
+先把 `192.168.1.21` / `192.168.1.10` 换成第 3.1 步查到的真实 IP。在地面机上：
 ```bash
 ping -c 3 192.168.1.21
+nc -vz 192.168.1.21 22          # 确认机载机 22 端口（SSH）可连
 ```
 在机载机上：
 ```bash
 ping -c 3 192.168.1.10
 ```
-两边都通才能继续。不通就先解决网络（查线、同网段、隔离、防火墙）。
+两边都通才能继续。不通就先解决网络（查线、同网段、关闭路由器 AP/客户端隔离、防火墙）。
+
+> **没有可用路由器时：用网线直连**
+> 两台机器用一根网线直接相连，各自手动配置同网段静态 IP（子网掩码均为 `255.255.255.0`）：
+> - Mac：系统设置 → 网络 → 有线网口 → 手动，IP 填 `192.168.50.10`
+> - 机载电脑（Ubuntu）：设置 → 网络 → 有线 → IPv4 → 手动，IP 填 `192.168.50.21`
+>
+> 后续所有配置中的地面 IP / 机载 IP 同步改为 `192.168.50.10` 与 `192.168.50.21`。
 
 ### 3.3　生成随机 Token（每个都不一样！）
 ```bash
@@ -310,13 +318,15 @@ curl -s -H "Authorization: Bearer 你的操作员Token" http://192.168.1.10:8765
 
 **① 在机载机上做一次性准备**（登录它的本地终端或用显示器键盘）：
 ```bash
-hostname -I                                       # 确认它的 IP
+whoami                                            # 记下你的实际用户名（不一定是 pilot）
+hostname -I                                       # 确认它的实际 IP
 sudo apt update
 sudo apt install -y openssh-server rsync python3-pip
 sudo systemctl enable --now ssh
+sudo ufw allow 22/tcp                             # 若开启了 ufw 防火墙
 ```
 
-**② 回到地面电脑，测试 SSH 登录：**
+**② 回到地面电脑，测试 SSH 登录**（把 `pilot` 和 `192.168.1.21` 换成第 ① 步查到的实际值）：
 ```bash
 ssh pilot@192.168.1.21
 ```
@@ -328,19 +338,42 @@ ssh pilot@192.168.1.21
 > ssh-copy-id pilot@192.168.1.21
 > ```
 
-**③ 用 rsync 同步代码**（地面电脑，仓库根目录）：
+**③ 用 rsync 同步代码**（地面电脑，仓库根目录；同时兼容 macOS `zsh` 与 Linux `bash`）：
 ```bash
+# 把 pilot 和 192.168.1.21 换成第 ① 步查到的实际用户名和 IP
 air=pilot@192.168.1.21
 ssh "$air" 'mkdir -p ~/swarmos'
 rsync -av --exclude='__pycache__/' --exclude='*.key' --exclude='.env' \
   --exclude='build/' --exclude='install/' --exclude='devel/' --exclude='log/' \
   --exclude='ground.yaml' --exclude='agent.yaml' --exclude='*.pem' \
-  --exclude='node_modules/' \
-  environment.yml packages apps algo_packages configs ros_drivers "$air:swarmos/"
+  --exclude='apps/web_ui/' --exclude='node_modules/' \
+  environment.yml packages apps algo_packages configs ros_drivers "${air}:swarmos/"
 ```
-这条命令会**跳过**所有私密配置（`ground.yaml`、`agent.yaml`、证书私钥），所以不会泄露密码。
+这条命令会**跳过**所有私密配置（`ground.yaml`、`agent.yaml`、证书私钥）以及机载端不需要的前端目录 `apps/web_ui/`。注意 `"${air}:swarmos/"` 必须带花括号，否则 macOS 默认 `zsh` 会报 `bad substitution`。
 
 > 💡 前端界面「**部署**」页可以按你填的 IP/用户名自动生成这些命令并一键复制，见第 6 节。
+
+**备选方案：用 U 盘拷贝代码（SSH 暂不通时）**
+
+1. **在地面机（Mac/Linux）仓库根目录打包**（排除私密文件与前端目录）：
+   ```bash
+   COPYFILE_DISABLE=1 tar -czf swarmos.tar.gz \
+     --exclude='__pycache__' --exclude='*.key' --exclude='*.pem' --exclude='.env' \
+     --exclude='ground.yaml' --exclude='agent.yaml' \
+     --exclude='build' --exclude='install' --exclude='devel' --exclude='log' \
+     --exclude='apps/web_ui' --exclude='node_modules' \
+     environment.yml packages apps algo_packages configs ros_drivers
+   ls -lh swarmos.tar.gz
+   ```
+2. 把 `swarmos.tar.gz` 拷入 **FAT32** 格式的 U 盘（Ubuntu 插上即可识别；exFAT 需先装 `exfat-fuse`）。
+3. **插到机载电脑上解压**：
+   ```bash
+   ls /media/$USER/                              # 查看 U 盘挂载目录名
+   mkdir -p ~/swarmos
+   tar -xzf "/media/$USER/<U盘名>/swarmos.tar.gz" -C ~/swarmos
+   ls ~/swarmos                                  # 应看到 packages apps algo_packages configs ros_drivers environment.yml
+   ```
+4. 解压后继续第 4.4 节。注意：U 盘只解决“拷代码”；`conda env create` 仍需机载电脑能联网下载依赖，且运行 Agent 时机载电脑仍必须能通过局域网连到地面站 `8765` 端口。
 
 ### 4.4　机载机：安装环境
 
@@ -384,6 +417,29 @@ conda activate swarmos
 python -m swarm_agent --config configs/agent.yaml
 ```
 **真机**请改用 `configs/agent_px4.example.yaml` 作模板，并先完成 ROS Bridge 等准备，详见 [real-drone-onboarding.md](real-drone-onboarding.md) 第 4–6 节。
+
+**自动连接与重连**
+
+- 给地面机预留固定地址。每台 Agent 都主动连接同一个 `ground_url`，使用独立的 `agent_id`、`device_id` 和设备 Token。把 ID 和 Token 保存到地面机 `configs/ground.yaml` 的 `devices`，仅在网页登记的设备会在 Ground 重启后丢失。
+- 局域网直连时，先从机载电脑运行 `curl -i http://192.168.1.10:8765/api/state`。未带凭据收到 401/403 表示已到达认证接口。若超时，检查路由、无线客户端隔离和防火墙。共享网络或室外按 4.7 节使用 HTTPS/WSS。通过 SSH 反向隧道时可以保留回环地址，但必须维持隧道。
+- Agent 运行期间遇到网络中断，默认等待 0.5、1、2 秒，此后每 4 秒重试，连接建立后重置。若 Ground 明确拒绝握手，核对设备登记和 Token 后重新启动 Agent。证书验证失败时修复证书或主机名。恢复连接不会自动取得飞行控制权。
+- 如需登录 Linux 后自动启动，在机载电脑创建 `~/.config/systemd/user/swarmos-agent.service`。将下面的仓库和 Python 路径替换为本机实际路径。PX4 还需按启动顺序准备好 ROS 驱动、Bridge 和套接字。切换前先落地、上锁、释放任务并停止旧 Agent，避免重复连接。
+
+```ini
+[Unit]
+Description=SwarmOS Agent
+
+[Service]
+WorkingDirectory=%h/swarmos
+ExecStart=%h/miniforge3/envs/swarmos/bin/python -m swarm_agent --config configs/agent.yaml
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+执行 `systemctl --user daemon-reload` 和 `systemctl --user enable --now swarmos-agent`，用 `journalctl --user -u swarmos-agent -n 30` 查看日志。若需要无人登录时也启动，由管理员按需执行 `loginctl enable-linger 用户名`。仅启用 Agent 服务不会启动 ROS、仿真器或 SSH 隧道。
 
 **让 Agent 在 SSH 断开后继续运行（推荐用 tmux）：**
 ```bash
@@ -571,7 +627,8 @@ conda run -n swarmos python -m pytest -p no:cacheprovider -q tests/unit tests/in
 | 前端「鉴权失败」 | 操作员 Token 填错；或浏览器页面地址不在 `allowed_origins` | 核对 `ground.yaml`；加入网页网址后重启 Ground |
 | 浏览器控制台 CORS 报错 | `allowed_origins` 缺少当前网页地址 | 精确补全（含 `http://`、IP、端口） |
 | Agent 一直不在线 | `agent_id`/Token 与 Ground `devices` 不一致；`ground_url` 错；网络不通 | 逐项核对；机载机 `ping` 地面机；`curl` 8765 端口 |
-| SSH 超时 | IP 错误、路由器客户端隔离、sshd 未启动 | `systemctl status ssh`，检查网段与隔离 |
+| SSH 超时 | 示例 IP 未替换、网段不同、路由器 AP 隔离、sshd 未启动或防火墙拦 22 端口 | 机载机查 `whoami` 和 `hostname -I`；地面机跑 `ping` 和 `nc -vz <IP> 22`；机载机查 `systemctl status ssh` 与 `sudo ufw allow 22/tcp` |
+| `zsh: bad substitution` | macOS `zsh` 把 `"$air:swarmos/"` 中的 `:s` 解析成了变量修饰符 | 给变量名加花括号：`"${air}:swarmos/"` |
 | 在线但遥测 `STALE` | 链路抖动或 Agent 数据源停了 | 看事件日志；真机查 `/drone/state`（真机手册第 9 节） |
 | 预检 `4003` 摘要漂移 | 两端算法包版本/文件不一致 | 重新 rsync 同步；必要时干净重装；重启 Ground 和 Agent |
 | 预检 `3002` | 缺能力，**属正常引导** | 点「确认一键补齐能力并复检」 |

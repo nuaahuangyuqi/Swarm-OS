@@ -43,6 +43,7 @@ class Control:
     def __init__(self, sdk):
         self.sdk = sdk
         self.active = {}
+        self.uncertain = OrderedDict()
         self.finished = OrderedDict()
         self.devices = {}
 
@@ -65,26 +66,37 @@ class Control:
         cmd_id = uid("cmd")
         # 先占位，避免快速动作的终态早于 ACK 被丢弃。
         self.active[cmd_id] = (target or self.sdk.host, asyncio.get_running_loop().create_future())
-        accepted = False
         try:
             body = await self.sdk._send(kind, dict(cmd_id=cmd_id, **data), "control.ack", target=target)
+        except TimeoutError:
+            result = ControlResult(cmd_id=cmd_id, outcome="TIMEOUT_UNKNOWN")
+        except BaseException:
+            self.active.pop(cmd_id, None)
+            self.finished.pop(cmd_id, None)
+            raise
+        else:
             result = ControlResult.model_validate(body)
             if result.cmd_id != cmd_id:
                 raise ValueError("控制回执 ID 不匹配")
-            accepted = result.outcome == "ACCEPTED"
-            return result
-        except TimeoutError:
-            return ControlResult(cmd_id=cmd_id, outcome="TIMEOUT_UNKNOWN")
-        finally:
-            if not accepted:
-                self.active.pop(cmd_id, None)
-                self.finished.pop(cmd_id, None)
+        if result.outcome in ("REJECTED", "NOT_SENT"):
+            self.active.pop(cmd_id, None)
+            self.finished.pop(cmd_id, None)
+        elif result.outcome == "TIMEOUT_UNKNOWN" and cmd_id in self.active:
+            # 超时记录单独限容，不能挤掉已受理、仍在执行的动作。
+            self.uncertain[cmd_id] = None
+            if len(self.uncertain) > 256:
+                oldest, _ = self.uncertain.popitem(last=False)
+                _, waiter = self.active.pop(oldest)
+                if not waiter.done():
+                    waiter.set_result(WaitResult(oldest, "UNKNOWN", "UNKNOWN_CMD_ID"))
+        return result
 
     def update(self, sender, status: ControlStatus):
         key = status.cmd_id
         if (status.run_id != self.sdk.run_id or status.status == "RUNNING"
                 or key not in self.active or self.active[key][0] != sender):
             return
+        self.uncertain.pop(key, None)
         _, future = self.active.pop(key)
         self.finished[key] = WaitResult(key, status.status, "ACTION_TERMINATED",
                                         status.error_code, status.message)

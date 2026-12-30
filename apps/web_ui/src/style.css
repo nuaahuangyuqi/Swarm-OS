@@ -154,3 +154,19 @@ main:has(.left):has(.right) .assistant {left:calc(50% + 26px);width:min(420px,10
   aside {bottom:184px}
   .deploy-body {display:block;overflow:auto}
 }
+
+.manual {bottom:16px;width:min(388px,calc(100vw - 80px))}
+.manual h2,.manual .metrics {margin:12px 0}
+.manual section {margin:12px 0;padding-top:12px}
+.manual select {flex:1;min-width:0}
+.manual .row+.row {margin-top:10px}
+.manual label {white-space:nowrap}
+.manual label input[type=number] {flex:1;min-width:0;margin:0}
+.manual label button {min-width:86px}
+.manual summary {cursor:pointer;color:var(--muted)}
+.manual article {padding:7px 0}
+.sticks {display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0;text-align:center;user-select:none}
+.stick-pad {position:relative;width:min(122px,100%);aspect-ratio:1;margin:7px auto;border:1px solid var(--line);border-radius:50%;touch-action:none;cursor:crosshair;
+ background:linear-gradient(var(--muted),var(--muted)) center/1px 100% no-repeat,linear-gradient(var(--muted),var(--muted)) center/100% 1px no-repeat,radial-gradient(circle,var(--content) 42%,var(--line) 43%,var(--fill) 45%)}
+.stick-pad i {position:absolute;width:25%;aspect-ratio:1;transform:translate(-50%,-50%);border-radius:50%;background:var(--accent);box-shadow:0 2px 9px #0005;pointer-events:none}
+.stick-limits {display:block;margin-top:5px}

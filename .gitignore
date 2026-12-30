@@ -8,6 +8,6 @@ logs/
 *.crt
 *.key
 devices.json
-configs/ground.yaml
-configs/agent.yaml
+configs/*.yaml
+!configs/*.example.yaml
 .vscode/

@@ -2,6 +2,7 @@
 import asyncio
 import secrets
 from collections import deque
+from contextlib import suppress
 from time import monotonic, time_ns
 
 from fastapi import WebSocket, WebSocketDisconnect
@@ -24,7 +25,8 @@ class RealtimeStateStore:
         self.origins = {origin} if isinstance(origin, str) else set(origin)
         self.snapshot_provider = snapshot_provider
         self.clients = {}
-        self.dropped = []
+        self.dropped = deque(maxlen=256)
+        self.closing = set()
 
     def telemetry(self):
         batch = {}
@@ -81,15 +83,22 @@ class RealtimeStateStore:
             transport = ws.scope.get("transport")
             if transport is None:
                 self.dropped.append((reason, 0))
-                asyncio.create_task(ws.close(1013))
+                task = asyncio.create_task(self.close_slow(ws))
+                self.closing.add(task)
+                task.add_done_callback(self.closing.discard)
                 return
             self.dropped.append((reason, transport.get_write_buffer_size()))
             transport.abort()
 
+    @staticmethod
+    async def close_slow(ws):
+        with suppress(WebSocketDisconnect, RuntimeError, OSError):
+            await ws.close(1013)
+
     async def observe(self, ws: WebSocket):
-        await ws.accept()
         if ws.headers.get("origin") not in self.origins:
             return await ws.close(1008)
+        await ws.accept()
         try:
             token = await asyncio.wait_for(ws.receive_text(), 2)
             if not secrets.compare_digest(token.encode(), self.token.encode()):

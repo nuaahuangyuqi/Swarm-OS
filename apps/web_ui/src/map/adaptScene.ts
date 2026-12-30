@@ -25,10 +25,12 @@ export function adaptScene(
   const drones = Object.values(state.agents).flatMap((a) => {
     const pose = poseOf(a.telemetry)
     const power = a.telemetry?.battery_percent
-    return pose
+    return pose && a.telemetry
       ? [
           {
             pose,
+            sessionId: a.telemetry.session_id,
+            sampleSeq: a.telemetry.sample_seq,
             drone_id: a.agent_id,
             status: a.agent_online ? a.control_state : 'OFFLINE',
             label: [a.agent_id, power == null ? '—' : Math.round(power) + '%', phrase(a)].join(' · '),

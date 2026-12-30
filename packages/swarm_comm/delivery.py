@@ -152,8 +152,8 @@ class PeerSender:
                 if not current():
                     break
                 try:
-                    await ws.send(raw)
                     sends += 1
+                    await ws.send(raw)
                     ack = await asyncio.wait_for(asyncio.shield(future), ACK_TIMEOUT_S)
                     accepted = ack.status == "ACCEPTED"
                     reason = ack.reason or ("queued" if accepted else "REJECTED")

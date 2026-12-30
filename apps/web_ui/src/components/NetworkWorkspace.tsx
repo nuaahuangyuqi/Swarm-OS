@@ -11,9 +11,11 @@ const issue = (a: Agent) =>
 export default function NetworkWorkspace({
   g,
   back,
+  single,
   deploy,
 }: {
   g: Ground
+  single: (id: string) => void
   deploy: (id: string) => void
   back: (id?: string) => void
 }) {
@@ -110,6 +112,7 @@ export default function NetworkWorkspace({
                         ))}
                       </td>
                       <td onClick={(e) => e.stopPropagation()}>
+                        <button onClick={() => single(id)}>单机</button>
                         <button onClick={() => deploy(id)}>推送</button>
                         <button onClick={() => edit(a)}>配置</button>
                         <button disabled={!a.agent_online} onClick={() => disconnect(id)}>

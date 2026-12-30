@@ -20,6 +20,7 @@ def now_ms():
 
 class GroundLink:
     def __init__(self, server, registry, store):
+        self.manual = None
         self.server = server
         self.nodes = server.nodes
         self.metadata = {}
@@ -27,6 +28,7 @@ class GroundLink:
         self.store = store
         self.state = GroundRecovery(service_packages=registry.valid_service)
         self.pending = {}
+        self.hello_instances = {}
         self.installed = {}
         self.identity = {}
         self.last_seen = {}
@@ -34,6 +36,23 @@ class GroundLink:
         self.emergencies = {}
         self.cmd_seq = Counter()
         self.scheduler = None
+        self.server.on_event = self.on_event
+
+    def on_event(self, event):
+        if event["code"] == "AGENT_OFFLINE":
+            self.fail_offline(event["source"])
+        self.store.event(event)
+
+    def fail_offline(self, name):
+        # 同名节点可能已重连，只唤醒旧通道的请求。
+        for channel, request, future in self.pending.values():
+            if request.target == name and channel.closed and not future.done():
+                future.set_exception(GroundError(2001, "Agent 离线", agent_id=name))
+
+    def clear_sequences(self, *, run_id=None, agent_id=None):
+        for key in list(self.cmd_seq):
+            if key[0] == run_id or key[2] == agent_id:
+                del self.cmd_seq[key]
 
     def register(self, name, token, metadata):
         if name in self.nodes:
@@ -51,7 +70,9 @@ class GroundLink:
             self.store.event(dict(code="AGENT_OFFLINE", source=node.name, title="代理连接已断开", reason=reason))
         for ch in channels:
             ch.close()
+        self.fail_offline(node.name)
         if remove:
+            self.clear_sequences(agent_id=node.name)
             name = node.name
             for cache in (self.nodes, self.installed, self.identity, self.last_seen, self.metadata,
                           self.emergency_seq, self.state.services):
@@ -108,10 +129,19 @@ class GroundLink:
         if pending and node.name not in self.state.cleaning:
             self.state.cleaning[node.name] = pending
         self.scheduler.recover_services(node.name)
-        self.scheduler.check_services(node.name)
+        self.hello_instances[node.name] = hello.running_instances
+        self.scheduler.check_services(node.name, reconnect=True)
         return action, expected
 
+    def stop_orphans(self, channel, instances):
+        for item in instances:
+            key = item["run_id"]
+            if item["kind"] == "service" and key in self.scheduler.ended_services:
+                channel.send("run.stop", dict(run_id=key, reason="service ended", force_after_ms=2000), run_id=key)
+
     def connected(self, node, channel):
+        self.fail_offline(node.name)
+        self.stop_orphans(channel, self.hello_instances.pop(node.name, ()))
         if node.name in self.state.cleaning:
             self.state.stop(node.name, channel)
 
@@ -123,15 +153,16 @@ class GroundLink:
         outcome = self.state.sync(name, self.recovery_snapshot(name, state))
         if outcome == "residual":
             self.state.stop(name, channel)
+        self.stop_orphans(channel, state.running_instances)
         self.scheduler.recover_services(name)
         self.scheduler.observe(node, state)
 
     def reconcile(self, run):
         self.state.run = None
         for name in run.participants:
-            node = self.nodes[name]
+            node = self.nodes.get(name)
             self.state.cleaning[name] = dict(run=run.run_id, request=None, ack=False)
-            if node.control and not node.control.closed:
+            if node and node.control and not node.control.closed:
                 self.state.stop(name, node.control)
 
     async def receive(self, node, channel, msg):
@@ -143,6 +174,8 @@ class GroundLink:
             status = ControlStatus.model_validate(msg.payload)
             if (run and name in run.participants and msg.sender == name and msg.target == "ground"
                     and status.run_id == run.run_id):
+                if self.manual:
+                    self.manual.status(status)
                 await self.scheduler.local.deliver(msg)
         elif msg.msg_type == "instance.status":
             self.scheduler.instance(name, msg)
@@ -194,20 +227,32 @@ class GroundLink:
         finally:
             del self.pending[msg.msg_id]
 
-    def authorized(self, name, run):
+    def authorized(self, name, run, *, require_online=True):
         node = self.nodes.get(name)
-        if run and run.status == "STARTING" and name in run.participants:
+        if run and run.status == "STARTING":
             raise GroundError(5002, "主任务尚未放行")
-        if (not run or run.run_id != self.state.run or run.status != "RUNNING" or name not in run.participants
-                or name in self.state.cleaning or not node.online or node.conflict
-                or node.epoch != self.scheduler.epochs.get(name)):
+        if (not run or run is not self.scheduler.current_main_run or run.run_id != self.state.run
+                or run.status != "RUNNING" or name not in run.participants or node is None
+                or name in self.state.cleaning or node.conflict or node.epoch != self.scheduler.epochs.get(name)
+                or (require_online and (not node.online or node.control.closed))):
             raise GroundError(6001, "当前设备未获本任务授权")
         return node
 
-    async def command(self, name, run, capability, action, params, ttl_ms=1000, cmd_id=None):
-        if run and name in run.participants and not self.nodes[name].online:
-            return RpcResult("NOT_SENT")
+    def stream(self, name, run, data):
         node = self.authorized(name, run)
+        if not node.stream or node.stream.closed or not node.control.last_peer_ping:
+            return False
+        node.down_seq += 1
+        frame = data.model_dump()
+        frame.update(context_epoch=node.epoch, seq=node.down_seq, timestamp_ms=now_ms())
+        self.server.stamp(node, frame, node.control, time.monotonic())
+        node.stream.send("control.stream", frame, run_id=run.run_id)
+        return True
+
+    async def command(self, name, run, capability, action, params, ttl_ms=1000, cmd_id=None):
+        node = self.authorized(name, run, require_online=False)
+        if not node.online or node.control.closed:
+            return RpcResult("NOT_SENT")
         scope = run.run_id, "ground", name
         self.cmd_seq[scope] += 1
         cmd = Command(cmd_id=cmd_id or uid("cmd"), cmd_seq=self.cmd_seq[scope], run_id=run.run_id,
@@ -232,6 +277,8 @@ class GroundLink:
                                   outcome=outcome, decision_ms=(time.monotonic() - started) * 1000))
 
         if not node or not node.online or node.control.closed or node.conflict:
+            if involved:
+                self.scheduler.finish(run, "STOPPED", reason or "emergency_offline")
             record("NOT_SENT")
             return dict(agent_id=name, cmd_id=cmd_id, outcome="NOT_SENT", error_code=2001, message="急停未发送")
         ch = node.control
@@ -245,7 +292,7 @@ class GroundLink:
         # P0 先发，避免普通 stop 抢先改变授权版本。等待期间禁止启动提交和 P3 抢占。
         # 同一任务多机急停共享停机判据，回执仍逐机返回。最后一机明确拒执前不可恢复运行。
         if involved and run.status in ("STARTING", "RUNNING"):
-            self.emergencies[run.run_id] = dict(pending=set(), stop=run.status == "STARTING")
+            self.emergencies[run.run_id] = dict(pending=set(), stop=run.status == "STARTING", done=asyncio.Event())
             run.status = "STOPPING"
             self.scheduler.event(run)
         group = self.emergencies.get(run.run_id) if involved else None
@@ -257,15 +304,18 @@ class GroundLink:
         finally:
             if group:
                 group["pending"].remove(cmd_id)
-                if reply is None or reply.outcome in ("ACCEPTED", "TIMEOUT_UNKNOWN") or reply.error_code == 2003:
+                if reply is None or reply.outcome in ("ACCEPTED", "TIMEOUT_UNKNOWN", "NOT_SENT") or reply.error_code == 2003:
                     group["stop"] = True
                 if not group["pending"]:
                     del self.emergencies[run.run_id]
-                    if group["stop"]:
-                        self.scheduler.finish(run, "STOPPED")
-                    elif run.status == "STOPPING" and run.run_id not in self.scheduler.stopping:
-                        run.status = "RUNNING"
-                        self.scheduler.event(run)
+                    try:
+                        if group["stop"]:
+                            self.scheduler.finish(run, "STOPPED")
+                        elif run.status == "STOPPING" and run.run_id not in self.scheduler.stopping:
+                            run.status = "RUNNING"
+                            self.scheduler.event(run)
+                    finally:
+                        group["done"].set()
         record(reply.outcome)
         message = reply.message
         if reply.outcome == "TIMEOUT_UNKNOWN":

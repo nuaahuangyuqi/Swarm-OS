@@ -13,8 +13,17 @@ driver=$!
 python3 -m "ros_drivers.bridges.ros${ROS_VERSION}_bridge" "$socket" &
 bridge=$!
 cleanup() {
+  trap - EXIT
+  trap '' TERM INT
   kill -TERM "$bridge" "$driver" 2>/dev/null || true
   wait
 }
 trap cleanup EXIT
-wait -n
+trap 'exit 143' TERM
+trap 'exit 130' INT
+if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )); then
+  wait -n
+else
+  # macOS 系统 Bash 3.2 没有 wait -n。
+  while kill -0 "$driver" 2>/dev/null && kill -0 "$bridge" 2>/dev/null; do sleep 0.1; done
+fi

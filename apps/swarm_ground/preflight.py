@@ -24,6 +24,8 @@ def preflight(registry, agents, package_id, agent_ids, inputs=None, enu_origin=N
             raise GroundError(2003, "设备身份冲突或清理未完成", agent_id=name)
         if not view["device_connected"] or view["telemetry_freshness"] != "FRESH":
             raise GroundError(2002, "设备断连或遥测过期", agent_id=name)
+        if (view["telemetry"].get("flight_health") or {}).get("failsafe") is True:
+            raise GroundError(2004, "飞控保护已触发", agent_id=name)
         if view["telemetry"]["rc_override"]:
             raise GroundError(2004, "飞手已接管", agent_id=name)
 

@@ -3,6 +3,5 @@ command_timeout_s: 0.3
 max_speed_m_s: 3.0
 max_yaw_rate_rad_s: 1.5
 simulation: true
-# PX4 otherwise considers a 2 m takeoff complete up to 0.8 m early.
-# V1 waits until the requested relative altitude is actually reached.
-sitl_takeoff_altitude_acceptance_m: 0.25
+# PX4 在容差边界即可切换到 HOLD，给 Agent 的 0.1 m 高度确认留出余量。
+sitl_takeoff_altitude_acceptance_m: 0.05

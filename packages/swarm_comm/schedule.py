@@ -94,7 +94,7 @@ class Schedule:
                 await launch(run, role)
             finally:
                 self.starting = None
-        if (generation != self.generation or run in self.ended_runs
+        if ((main and generation != self.generation) or run in self.ended_runs
                 or (cancel_check and cancel_check())):
             self.mark_ended(run)
             if role and on_abort:

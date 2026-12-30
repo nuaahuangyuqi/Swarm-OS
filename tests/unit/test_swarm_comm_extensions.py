@@ -276,6 +276,7 @@ def test_origins(origins):
         ws.send_json.side_effect = WebSocketDisconnect()
         asyncio.run(store.observe(ws))
         if origin == "bad":
+            ws.accept.assert_not_awaited()
             ws.close.assert_awaited_once_with(1008)
         else:
             frame = ws.send_json.call_args.args[0]
@@ -361,5 +362,235 @@ def test_emergency_rechecks_before_dispatch(change):
         else:
             ack = ch.send.call_args.args[1]
             assert ack["status"] == "REJECTED" and ack["message"] == change
+
+    asyncio.run(scenario())
+
+
+def test_ground_ipc_isolation():
+    async def scenario():
+        events = asyncio.Queue()
+        release = asyncio.Event()
+
+        async def control(msg):
+            events.put_nowait(msg.msg_id)
+            if msg.msg_id == first.msg_id:
+                await asyncio.wait_for(release.wait(), 1.5)
+
+        local = LocalHost("ground", Mock(), Mock(), Mock(), on_control=control)
+        async with local.listen():
+            local.issue("failed", "ground")
+            with pytest.raises(TimeoutError):
+                await local.wait_ready("failed", Mock(returncode=None), 0.01)
+            assert not local.tokens
+            env = local.issue("r1", "ground")
+            async with connect(local.url, proxy=None) as ws:
+                await ws.send(json.dumps(dict(host="ground", run="r1", role="ground",
+                                              token=env["SWARM_LOCAL_TOKEN"])))
+                assert await ws.recv() == "READY"
+                first, second, stream, other = [message("control." + kind)
+                                                for kind in ("discrete", "resume", "stream", "discrete")]
+                other.target = "agt-02"
+                await ws.send(first.model_dump_json())
+                assert await events.get() == first.msg_id
+                for msg in (second, stream, other):
+                    await ws.send(msg.model_dump_json())
+                assert {await asyncio.wait_for(events.get(), 0.3) for _ in range(2)} == {other.msg_id, stream.msg_id}
+                release.set()
+                assert await events.get() == second.msg_id
+                await ws.send("bad")
+                await ws.wait_closed()
+                assert ws.close_code == 1008
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+def test_dispatch_failure_and_watermark():
+    from swarm_common import Command
+    from swarm_comm.rpc import Ledger
+
+    async def scenario():
+        ledger = Ledger()
+        cmd = Command(cmd_id="cmd-000000000001", cmd_seq=1, capability="control.basic", action="hold",
+                      timestamp_ms=0, context_epoch=1, run_id="r1")
+
+        async def fail(command):
+            await asyncio.sleep(0)
+            raise RuntimeError("device")
+
+        calls = [ledger.dispatch("ground", AGENT, cmd, monotonic(), fail) for _ in range(2)]
+        a, b = await asyncio.gather(*calls)
+        assert a == b and a.status == "REJECTED" and a.error_code == 5003
+        execute = AsyncMock(return_value=a)
+        for i in range(257):
+            cmd.run_id = str(i)
+            await ledger.dispatch("ground", AGENT, cmd, monotonic(), execute)
+        assert len(ledger.watermark) == 256
+        ledger.clear_run("256")
+        assert len(ledger.watermark) == 255
+
+    asyncio.run(scenario())
+
+
+def test_delivery_boundaries():
+    from swarm_comm.delivery import PeerSender
+    from swarm_comm.recovery import PendingResults
+    from swarm_comm.route import Uplink
+
+    sender = PeerSender(AGENT, "r1", ["ground"])
+    packet = sender.packet("ground", "RELIABLE", {})
+    result, _, count = asyncio.run(sender.reliable(AsyncMock(send=AsyncMock(side_effect=OSError)),
+                                                   packet, lambda: True))
+    assert result.outcome == "TIMEOUT_UNKNOWN" and count == 1
+    for control in (None, Mock(closed=True)):
+        assert Uplink().send(message("peer.ack"), control, None) == "offline"
+    router = Router({}, "r1")
+    router._forwarded.extend(range(1100))
+    assert len(router.forwarded) == 1024 and router.forwarded[-1:] == [1099]
+    pending = PendingResults(AGENT)
+    pending.add("r1", {})
+    ch = Mock()
+    ch.send.side_effect = [Mock(msg_id="first"), Mock(msg_id="later")]
+    pending.flush(ch, reconnect=True)
+    pending.items["r1"]["sent"] -= 1.1
+    pending.flush(ch)
+    ack = message("run.result_ack", host=AGENT, run_id="r1", status="STORED")
+    ack.reply_to = "first"
+    assert pending.confirm(ack) == 2 and not pending.items
+
+
+def test_service_survives_main_stop():
+    schedule = Schedule()
+    asyncio.run(schedule.start(CFG, AsyncMock()))
+
+    async def launch(run, role):
+        schedule.revoke("r1")
+
+    cfg = dict(CFG, run_id="service", kind="service", grant_control=False)
+    assert asyncio.run(schedule.start(cfg, launch))["status"] == "READY"
+
+
+def test_conflict_and_legacy_rejection():
+    from swarm_comm.server import GroundServer
+
+    server = GroundServer({AGENT: "token"})
+    node = server.nodes[AGENT]
+    assert node.register("boot") and node.register("other")
+    node.control, node.stream = Mock(closed=False), Mock(closed=False)
+    node.control.socket.close = AsyncMock(side_effect=OSError)
+    node.stream.socket.close = AsyncMock(side_effect=RuntimeError)
+    hello = client(None).hello.wire(legacy=True)
+    msg = Envelope(sender=AGENT, target="ground", msg_type="agent.hello", payload=hello)
+    ws = AsyncMock()
+    ws.receive_text.return_value = msg.model_dump_json()
+    asyncio.run(server.control(ws))
+    assert node.conflict and not node.online
+    for ch in (node.control, node.stream):
+        ch.socket.close.assert_awaited_once_with(1000)
+    assert "reason" not in Envelope.model_validate_json(ws.send_text.call_args.args[0]).payload
+
+
+def test_idle_stream_and_control_reconnect():
+    async def scenario():
+        sockets = asyncio.Queue()
+        streams = []
+        blocked, cancelled = asyncio.Event(), asyncio.Event()
+
+        async def handler(payload):
+            if payload.emergency_seq == 1:
+                raise RuntimeError("adapter")
+            blocked.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        async def ground(ws):
+            hello = Envelope.model_validate_json(await ws.recv())
+            if ws.request.path == "/ws/stream":
+                streams.append(ws)
+                async for _ in ws:
+                    pass
+            else:
+                welcome = Welcome(accepted=True, ground_boot_id="g", link_session_id="link",
+                                  reconcile_action="KEEP_AND_SYNC", expected_run_id="r1", server_time_ms=0)
+                reply = message("ground.hello_ack", **welcome.model_dump())
+                reply.reply_to = hello.msg_id
+                await ws.send(reply.model_dump_json())
+                sockets.put_nowait(ws)
+            await ws.wait_closed()
+
+        async with serve(ground, "127.0.0.1", 0) as server:
+            agent = client(handler)
+            agent.telemetry = lambda session, seq: dict(session_id=session, sample_seq=seq, rel_alt_m=0,
+                z_up_m=None, enu_pose=None, enu_vel={}, armed=False, in_air=False, flight_mode="",
+                rc_override=False, updated_at_ms=0)
+            agent.url = agent.stream_url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+            task = asyncio.create_task(agent.run())
+            try:
+                ws = await sockets.get()
+                while not streams:
+                    await asyncio.sleep(0.01)
+                for _ in range(7):
+                    await ws.send(message("sys.ping", ping_id="p", sender_mono_ms=1).model_dump_json())
+                    await asyncio.sleep(0.9)
+                assert len(streams) == 1 and streams[0].close_code is None
+                await ws.send(emergency().model_dump_json())
+                while True:
+                    ack = Envelope.model_validate_json(await ws.recv())
+                    if ack.msg_type == "control.emergency_ack":
+                        assert ack.payload["error_code"] == 5003
+                        break
+                next_msg = emergency()
+                next_msg.payload["emergency_seq"] = 2
+                await ws.send(next_msg.model_dump_json())
+                await blocked.wait()
+                await ws.send(Envelope(sender=AGENT, target="ground", msg_type="sys.ping", payload={}).model_dump_json())
+                await cancelled.wait()
+                assert await sockets.get() is not ws
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(asyncio.wait_for(scenario(), 10))
+
+
+def test_takeover_survives_old_socket_error(monkeypatch):
+    from swarm_comm.server import GroundServer
+
+    server = GroundServer({AGENT: "token"})
+    node = server.nodes[AGENT]
+    node.control = Mock(closed=False)
+    node.control.socket.close = AsyncMock(side_effect=WebSocketDisconnect())
+    msg = Envelope(sender=AGENT, target="ground", msg_type="agent.hello", payload=client(None).hello.model_dump())
+    ws = AsyncMock(scope={})
+    ws.receive_text.return_value = msg.model_dump_json()
+
+    async def connected(channel, read, receive, heartbeat):
+        heartbeat.close()
+        assert channel is node.control and not channel.closed
+        node.conflict = True
+        await receive(message("run.start_ack", context_epoch=99))
+        assert node.epoch == 1
+
+    serve_new = AsyncMock(side_effect=connected)
+    monkeypatch.setattr("swarm_comm.server.serve", serve_new)
+    asyncio.run(server.control(ws))
+    serve_new.assert_awaited_once()
+
+
+def test_slow_close_and_missing_socket():
+    from swarm_comm.transport import configure_socket
+
+    assert configure_socket(Mock(get_extra_info=Mock(return_value=None)), Mock()) is None
+
+    async def scenario():
+        store = RealtimeStateStore({}, "token", "origin")
+        store.dropped.extend([("queue", 0)] * 256)
+        ws = AsyncMock(scope={})
+        ws.close.side_effect = RuntimeError("closed")
+        store.clients[ws] = asyncio.Queue()
+        store.disconnect(ws, "timeout")
+        await asyncio.gather(*store.closing)
+        assert not store.closing and len(store.dropped) == 256 and store.dropped[-1][0] == "timeout"
 
     asyncio.run(scenario())

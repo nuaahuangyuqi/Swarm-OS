@@ -1,17 +1,19 @@
 import { useState } from 'react'
-import { eligible, fmt, phrase, running, type Agent, type Scope } from '../api/client'
+import { canRestResume, eligible, fmt, phrase, running, type Agent, type Scope } from '../api/client'
 import type { Ground } from '../api/useGround'
 import { Land } from './TopBar'
 
 export default function AgentInspector({
   g,
   a,
+  single,
   compose,
   following,
   follow,
 }: {
   g: Ground
   a: Agent
+  single: () => void
   compose: () => void
   following: boolean
   follow: () => void
@@ -20,19 +22,6 @@ export default function AgentInspector({
   const id = a.agent_id,
     t = a.telemetry,
     p = t?.enu_pose
-  const h = t?.flight_health
-  const health = {
-    flight_phase: h?.flight_phase,
-    armed: t?.armed,
-    in_air: t?.in_air,
-    landed: h?.landed,
-    offboard: h?.offboard,
-    armable: h?.armable,
-    local_position_ok: h?.local_position_ok,
-    global_position_ok: h?.global_position_ok,
-    home_position_ok: h?.home_position_ok,
-    failsafe: h?.failsafe,
-  }
   const blocked =
     !a.agent_online || a.conflict || (scope === 'TASK' && (!running(g.run) || !g.run?.participants[id]))
   return (
@@ -41,6 +30,7 @@ export default function AgentInspector({
         <span>
           {phrase(a)} · {a.control_state}
         </span>
+        <button onClick={single}>单机控制</button>
         <button aria-pressed={following} onClick={follow}>
           ◎ 视角跟随
         </button>
@@ -74,29 +64,7 @@ export default function AgentInspector({
       </small>
       <section>
         <h3>FlightHealth · 飞行状态</h3>
-        <div className="health">
-          {Object.entries(health).map(([key, value]) => (
-            <div key={key}>
-              <small>{key}</small>
-              {value == null || value === '' ? (
-                <span className="amber">? 未知</span>
-              ) : key === 'failsafe' ? (
-                <b className={value ? 'bad' : 'good'}>{value ? '触发' : '正常'}</b>
-              ) : typeof value === 'boolean' ? (
-                value ? (
-                  '是'
-                ) : (
-                  '否'
-                )
-              ) : (
-                value
-              )}
-            </div>
-          ))}
-        </div>
-        {a.source_type === 'real' && h?.failsafe == null && (
-          <p className="bad">真机 failsafe 未知，请飞手持续遥控监护，随时准备接管。</p>
-        )}
+        <FlightHealth a={a} />
         <h3>物理安全检查</h3>
         {t?.rc_override == null && <p className="amber">遥控接管状态未知</p>}
         {[a.agent_online && a.device_connected, t?.rc_override === false, !a.reconciling].map((ok, i) =>
@@ -126,7 +94,7 @@ export default function AgentInspector({
             disabled={blocked}
             send={() => g.emergency(id, 'land', scope)}
           />
-          <button disabled={a.control_state !== 'HOLDING' || !eligible(a)} onClick={() => g.resume(id)}>
+          <button disabled={!canRestResume(g.run, a)} onClick={() => g.resume(id)}>
             Resume
           </button>
         </div>
@@ -163,6 +131,50 @@ export default function AgentInspector({
             </label>
           ))}
       </section>
+    </>
+  )
+}
+
+export function FlightHealth({ a }: { a: Agent }) {
+  const t = a.telemetry
+  const h = t?.flight_health
+  const health = {
+    flight_phase: h?.flight_phase,
+    armed: t?.armed,
+    in_air: t?.in_air,
+    landed: h?.landed,
+    offboard: h?.offboard,
+    armable: h?.armable,
+    local_position_ok: h?.local_position_ok,
+    global_position_ok: h?.global_position_ok,
+    home_position_ok: h?.home_position_ok,
+    failsafe: h?.failsafe,
+  }
+  return (
+    <>
+      <div className="health">
+        {Object.entries(health).map(([key, value]) => (
+          <div key={key}>
+            <small>{key}</small>
+            {value == null || value === '' ? (
+              <span className="amber">? 未知</span>
+            ) : key === 'failsafe' ? (
+              <b className={value ? 'bad' : 'good'}>{value ? '触发' : '正常'}</b>
+            ) : typeof value === 'boolean' ? (
+              value ? (
+                '是'
+              ) : (
+                '否'
+              )
+            ) : (
+              value
+            )}
+          </div>
+        ))}
+      </div>
+      {a.source_type === 'real' && h?.failsafe == null && (
+        <p className="bad">真机 failsafe 未知，请飞手持续遥控监护，随时准备接管。</p>
+      )}
     </>
   )
 }

@@ -139,7 +139,8 @@ def test_patrol_waits_for_each_action():
         control = SimpleNamespace(call=lambda tag, action, task: send(action), wait_done=wait)
         cap = SimpleNamespace(subscribe=AsyncMock(), latest=Mock(return_value=None))
         sdk = SimpleNamespace(uav=lambda: uav, control=control, capability=cap, is_stopping=False,
-                              sleep=asyncio.sleep, report_progress=AsyncMock())
+                              sleep=asyncio.sleep, report_progress=AsyncMock(),
+                              get_telemetry=AsyncMock(return_value=SimpleNamespace(in_air=True)))
         task = dict(frame="LOCAL_ENU", z_mode="REL_HOME", waypoints=[{}], alt_rel_m=3)
         assert await execute(sdk, task) == (True, 0, True)
         assert events == ["arm", "done:arm", "takeoff", "done:takeoff",
@@ -147,3 +148,49 @@ def test_patrol_waits_for_each_action():
         cap.latest.assert_called_with("vision.target_detect", max_age_s=0.5)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_patrol_cleanup(timeout):
+    from types import SimpleNamespace as NS
+    from unittest.mock import AsyncMock, Mock
+    from algo_packages.main_tasks.patrol_dual_area.agent.main import execute
+
+    async def scenario():
+        async def wait(cmd_id, timeout):
+            if cmd_id == "takeoff":
+                assert timeout == 60
+                if fail_takeoff:
+                    return NS(status="UNKNOWN")
+            return NS(status="SUCCEEDED")
+
+        fail_takeoff = timeout
+        uav = Mock()
+        for action in ("arm", "takeoff", "land"):
+            setattr(uav, action, AsyncMock(return_value=NS(outcome="ACCEPTED", cmd_id=action)))
+        sdk = NS(uav=lambda: uav, is_stopping=False, capability=NS(subscribe=AsyncMock()),
+                 control=NS(wait_done=wait, call=AsyncMock(side_effect=RuntimeError("patrol"))),
+                 get_telemetry=AsyncMock(return_value=NS(in_air=True)))
+        task = dict(frame="LOCAL_ENU", z_mode="REL_HOME", waypoints=[{}], alt_rel_m=3)
+        if fail_takeoff:
+            assert await execute(sdk, task) == (False, 0, True)
+        else:
+            with pytest.raises(RuntimeError, match="patrol"):
+                await execute(sdk, task)
+        uav.land.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_waypoint_goto_validation():
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    from algo_packages.builtin_primitives.waypoint.agent.main import Waypoint
+
+    manifest = load_manifest(ROOT / "builtin_primitives/waypoint/manifest.yaml")
+    assert "telemetry.pose" in manifest.components.agent.required_capabilities
+    ctx = Mock()
+    for xyz in ((float("nan"), 1, 2), (1, float("inf"), 2), (1, 1, -1)):
+        cmd = NS(action="goto", params=dict(zip(("x_e_m", "y_n_m", "z_rel_m"), xyz)))
+        assert not asyncio.run(Waypoint().start(cmd, 1, ctx))
+    ctx.send_stream.assert_not_called()

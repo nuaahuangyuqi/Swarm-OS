@@ -26,6 +26,13 @@ class Component(Wire):
     provided_capabilities: list[Capability] = Field(default_factory=list)
     shared_files: list[str] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def check_entrypoint(self):
+        module, _, attr = self.entrypoint.partition(":")
+        if not attr.isidentifier() or not all(part.isidentifier() for part in module.split(".")):
+            raise ValueError("入口必须为 module:attr")
+        return self
+
 
 class Components(Wire):
     ground: Component | None = None
@@ -49,6 +56,10 @@ class PackageManifest(Wire):
             raise ValueError("至少需要一个组件入口")
         if self.kind == "main_task" and self.decision_mode is None:
             raise ValueError("主任务必须指定 decision_mode")
+        if self.kind == "primitive" and self.components.ground:
+            raise ValueError("原语只允许 agent 组件")
+        if self.kind != "main_task" and self.decision_mode is not None:
+            raise ValueError("服务和原语不能指定 decision_mode")
         if self.decision_mode is not None:
             expected = {"centralized": {"ground"}, "hybrid": {"ground", "agent"},
                         "distributed": {"agent"}}[self.decision_mode]
@@ -93,11 +104,18 @@ def compute_component_hashes(package_dir: Path, manifest: PackageManifest) -> di
             if not entry.is_file():
                 continue
             # 并列 ground.py / agent.py 不能互相污染摘要。
-            if entry.parent == root or entry.stem == role:
+            if entry.parent == root:
                 files = {entry}
             else:
                 files = set(entry.parent.rglob("*.py"))
-        files.update(root / name for name in manifest.shared_files + component.shared_files)
+        for name in manifest.shared_files + component.shared_files:
+            file = root / name
+            resolved = file.resolve()
+            if (Path(name).is_absolute() or ".." in Path(name).parts or not resolved.is_relative_to(root)
+                    or {"__pycache__", ".venv"}.intersection(Path(name).parts + resolved.relative_to(root).parts)
+                    or file.suffix != ".py" or resolved.suffix != ".py" or not file.is_file()):
+                raise ValueError(f"无效的共享源码路径: {name}")
+            files.add(file)
         digest = hashlib.sha256()
         file_count = 0
         for file in sorted(files, key=lambda f: f.relative_to(root).as_posix()):

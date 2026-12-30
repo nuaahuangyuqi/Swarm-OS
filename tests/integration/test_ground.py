@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 import pytest
 import uvicorn
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from swarm_agent.config import load_config as agent_config
 from swarm_agent.daemon import AgentDaemon
@@ -173,34 +173,31 @@ def test_rest_and_ws():
             state = await e.api("state")
             assert state["agents"][A]["telemetry_freshness"] == "FRESH"
             assert e.config.devices[A] not in json.dumps(state)
-            for origin in [*e.config.allowed_origins, "http://untrusted"]:
+            with pytest.raises(InvalidStatus) as denied:
+                await connect("ws://" + e.url + "/ws/ui", origin="http://untrusted", proxy=None)
+            assert denied.value.response.status_code == 403
+            for origin in e.config.allowed_origins:
                 async with connect("ws://" + e.url + "/ws/ui", origin=origin, proxy=None) as ws:
-                    if origin == "http://untrusted":
-                        with pytest.raises(ConnectionClosed):
-                            await ws.recv()
-                        assert ws.close_code == 1008
-                    else:
-                        await ws.send(e.config.operator_token)
-                        snapshot = json.loads(await ws.recv())
-                        assert snapshot["type"] == "ui.snapshot"
-                        assert set(snapshot["data"]["agents"]) == {A, B}
-                        assert set(snapshot) == {"type", "ts_ms", "data"}
-                        batch = json.loads(await ws.recv())
-                        assert batch["type"] == "ui.telemetry_batch"
-                        assert batch["data"][A]["flight_health"] == state["agents"][A]["telemetry"]["flight_health"]
-                        sample = state["agents"][A]["telemetry"]
-                        for key in ("enu_pose", "battery_percent", "armed", "in_air", "rc_override", "session_id"):
-                            assert batch["data"][A][key] == sample[key]
-                        assert batch["data"][A]["sample_seq"] >= sample["sample_seq"]
-                        start = time.monotonic()
-                        for _ in range(4):
-                            assert json.loads(await ws.recv())["type"] == "ui.telemetry_batch"
-                        assert 5 <= 4 / (time.monotonic() - start) <= 10
-                        e.g.store.event(dict(code="CHECK"))
-                        event = json.loads(await asyncio.wait_for(ws.recv(), 0.1))
-                        assert event["type"] == "ui.event"
-                        assert SystemEvent.model_validate(event["data"]).code == "CHECK"
-
+                    await ws.send(e.config.operator_token)
+                    snapshot = json.loads(await ws.recv())
+                    assert snapshot["type"] == "ui.snapshot"
+                    assert set(snapshot["data"]["agents"]) == {A, B}
+                    assert set(snapshot) == {"type", "ts_ms", "data"}
+                    batch = json.loads(await ws.recv())
+                    assert batch["type"] == "ui.telemetry_batch"
+                    assert batch["data"][A]["flight_health"] == state["agents"][A]["telemetry"]["flight_health"]
+                    sample = state["agents"][A]["telemetry"]
+                    for key in ("enu_pose", "battery_percent", "armed", "in_air", "rc_override", "session_id"):
+                        assert batch["data"][A][key] == sample[key]
+                    assert batch["data"][A]["sample_seq"] >= sample["sample_seq"]
+                    start = time.monotonic()
+                    for _ in range(4):
+                        assert json.loads(await ws.recv())["type"] == "ui.telemetry_batch"
+                    assert 5 <= 4 / (time.monotonic() - start) <= 10
+                    e.g.store.event(dict(code="CHECK"))
+                    event = json.loads(await asyncio.wait_for(ws.recv(), 0.1))
+                    assert event["type"] == "ui.event"
+                    assert SystemEvent.model_validate(event["data"]).code == "CHECK"
     asyncio.run(scenario())
 
 
@@ -1188,5 +1185,231 @@ def test_emergency_preempts_blocked_primitive():
             assert (await request).outcome == "REJECTED"
             await until(lambda: residual)
             assert residual == [False]
+
+    asyncio.run(scenario())
+
+
+def test_manual_control():
+    async def scenario():
+        async with lab((A,)) as e:
+            def socket():
+                return connect("ws://" + e.url + "/ws/manual", origin=e.config.allowed_origins[0], proxy=None)
+
+            with pytest.raises(HTTPError) as error:
+                await e.api("runs", dict(package_id="pkg.builtin.manual_control", version="0.1.0", participants=[A]))
+            assert error.value.code == 422
+            claim = json.dumps(dict(token=e.config.operator_token, agent_id=A))
+            async with socket() as ws:
+                await ws.send(json.dumps(dict(token="invalid", agent_id=A)))
+                with pytest.raises(ConnectionClosed):
+                    await ws.recv()
+            async with socket() as ws:
+                await ws.send(claim)
+                first = json.loads(await ws.recv())
+                assert first.get("run_id"), first
+                async with socket() as other:
+                    await other.send(claim)
+                    assert "error" in json.loads(await other.recv())
+                with pytest.raises(GroundError):
+                    await e.s.start(CENTRAL, [A])
+                seq = 0
+
+                async def send(action, **kwargs):
+                    nonlocal seq
+                    seq += 1
+                    await ws.send(json.dumps(dict(seq=seq, action=action, **kwargs)))
+                    return json.loads(await ws.recv())
+
+                async def execute(action, **kwargs):
+                    result = await send(action, **kwargs)
+                    assert not result["error"], result
+                    async with asyncio.timeout(6):
+                        while result["busy"]:
+                            await asyncio.sleep(0.05)
+                            result = await send("heartbeat")
+                    item = result["history"][0]
+                    assert item["outcome"] == "ACCEPTED" and item["status"] == "SUCCEEDED", item
+
+                await until(lambda: e.g.link.nodes[A].sync.control_state == "ACTIVE")
+                neutral = dict(forward=0, left=0, up=0, yaw=0)
+                move = dict(forward=1, left=1, up=-1, yaw=1)
+                await ws.send(json.dumps(dict(seq=1, action="velocity", sticks=dict(move, yaw=2))))
+                assert json.loads(await ws.recv())["error"]
+                assert (await send("velocity", sticks=neutral))["error"]
+                await ws.send(json.dumps(dict(seq=seq+1, action="takeoff", alt_rel_m=20)))
+                assert json.loads(await ws.recv())["error"]
+                assert (await send("takeoff", alt_rel_m=2))["error"]
+                await execute("arm")
+                await until(lambda: e.g.link.nodes[A].latest["armed"])
+                assert (await send("release"))["error"]
+                await execute("takeoff", alt_rel_m=2)
+                await until(lambda: e.g.link.nodes[A].latest["in_air"])
+                assert (await send("disarm"))["error"]
+                assert (await send("velocity", sticks=move))["error"]
+                adapter = e.agents[A].adapter
+                from unittest.mock import Mock
+                adapter.send_stream = Mock(wraps=adapter.send_stream)
+                assert (await send("velocity", sticks=neutral))["streaming"]
+                await until(lambda: adapter.flight_mode == "VELOCITY")
+                assert (await send("velocity", sticks=move))["streaming"]
+                await until(lambda: adapter.velocity[2] < 0)
+                frame = adapter.send_stream.call_args.args[0]
+                assert frame.frame == "BODY_FLU"
+                assert frame.payload == pytest.approx(dict(vx_f_mps=2**-0.5, vy_l_mps=2**-0.5,
+                                                          vz_u_mps=-0.5, yaw_rate_radps=0.5))
+                await send("velocity", sticks=neutral)
+                await until(lambda: adapter.velocity == (0, 0, 0))
+                await execute("hold")
+                assert adapter.in_safe_hold
+                assert (await send("resume"))["error"]
+                await send("velocity", sticks=neutral)
+                await until(lambda: adapter.flight_mode == "VELOCITY")
+                await e.agents[A].motion.hold("STREAM_STALE")
+                await until(lambda: e.g.link.nodes[A].sync.control_state == "HOLDING")
+                result = await send("velocity", sticks=move)
+                assert not result["streaming"] and "保护悬停" in result["error"]
+                assert "接管" not in result["error"] and adapter.in_safe_hold
+                assert (await send("velocity", sticks=move))["error"]
+                await execute("resume")
+                await until(lambda: e.g.link.nodes[A].sync.control_state == "ACTIVE")
+                assert adapter.in_safe_hold and adapter.velocity == (0, 0, 0)
+                await execute("land")
+                await until(lambda: not e.g.link.nodes[A].latest["in_air"])
+                await execute("disarm")
+                await until(lambda: not e.g.link.nodes[A].latest["armed"])
+                assert (await send("release"))["released"]
+            await e.clean()
+            assert (await e.api(f"runs/{first['run_id']}/stop", {}))["status"] == "STOPPED"
+            assert not any(key[0] == first["run_id"] for key in e.g.link.cmd_seq)
+            async with socket() as ws:
+                await ws.send(claim)
+                assert json.loads(await ws.recv()).get("run_id")
+                seq = 0
+                await until(lambda: e.g.link.nodes[A].sync.control_state == "ACTIVE")
+                await execute("arm")
+                await until(lambda: e.g.link.nodes[A].latest["armed"])
+                await execute("takeoff", alt_rel_m=2)
+                await until(lambda: e.g.link.nodes[A].latest["in_air"])
+                await send("velocity", sticks=neutral)
+                await send("velocity", sticks=move)
+                await until(lambda: e.agents[A].adapter.velocity[2] < 0)
+                with pytest.raises(ConnectionClosed):
+                    await asyncio.wait_for(ws.recv(), 2)
+            await until(lambda: e.s.current_main_run.status == "STOPPED")
+            assert e.agents[A].adapter.in_safe_hold
+            await e.clean()
+
+    asyncio.run(scenario())
+
+
+def test_manual_heartbeat_timeout(monkeypatch):
+    async def scenario():
+        async with lab((A,)) as e:
+            monkeypatch.setattr("swarm_ground.manual.LEASE_SECONDS", 0.5)
+            async with connect("ws://" + e.url + "/ws/manual", origin=e.config.allowed_origins[0], proxy=None) as ws:
+                await ws.send(json.dumps(dict(token=e.config.operator_token, agent_id=A)))
+                assert json.loads(await ws.recv())["run_id"]
+                with pytest.raises(ConnectionClosed):
+                    await asyncio.wait_for(ws.recv(), 2)
+                await until(lambda: e.s.current_main_run.status == "STOPPED")
+                await e.clean()
+                assert not e.agents[A].adapter.armed
+
+    asyncio.run(scenario())
+
+
+def test_stop_waits_for_all_emergency_replies():
+    from swarm_comm.rpc import RpcResult
+
+    async def scenario():
+        async with lab() as e:
+            run = await e.s.start(CENTRAL, [A, B])
+            link = e.g.link
+            gates = {name: asyncio.Event() for name in (A, B)}
+            sent = set()
+
+            async def request(msg, ch, timeout):
+                assert msg.msg_type == "control.emergency"
+                sent.add(msg.target)
+                await gates[msg.target].wait()
+                return RpcResult("REJECTED", error_code=6005)
+
+            for name in gates:
+                link.nodes[name].control.calls.request = request
+            tasks = [asyncio.create_task(link.emergency(name, "TASK", "hold", run.run_id)) for name in gates]
+            await until(lambda: len(sent) == 2)
+            assert (await e.api(f"runs/{run.run_id}/stop", {}))["status"] == "STOPPING"
+            stop = asyncio.create_task(e.s.stop(run.run_id))
+            gates[A].set()
+            await tasks[0]
+            assert not stop.done() and not link.state.cleaning and link.state.run == run.run_id
+            assert all(agent.active == run.run_id for agent in e.agents.values())
+            gates[B].set()
+            await tasks[1]
+            assert (await asyncio.wait_for(stop, 5)).status == "STOPPED"
+            await e.clean()
+            assert all(not agent.active for agent in e.agents.values())
+
+    asyncio.run(scenario())
+
+
+def test_manual_cancel_at_running():
+    from swarm_ground.manual import PACKAGE
+
+    async def scenario():
+        async with lab((A,)) as e:
+            original = e.s.local.send
+            reached = asyncio.Event()
+
+            async def pause(key, kind, data):
+                if kind == "run.activated":
+                    reached.set()
+                    await asyncio.Event().wait()
+                await original(key, kind, data)
+
+            e.s.local.send = pause
+            task = asyncio.create_task(e.s.start(PACKAGE, [A]))
+            await asyncio.wait_for(reached.wait(), 5)
+            run = e.s.current_main_run
+            assert run.status == "RUNNING"
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            await until(lambda: run.status == "STOPPED")
+            await e.clean()
+            assert not e.agents[A].active and not e.s.supervisor.children
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("action", ["hold", "land"])
+def test_manual_protection_preempts_takeoff(action):
+    async def scenario():
+        async with lab((A,)) as e:
+            async with connect("ws://" + e.url + "/ws/manual", origin=e.config.allowed_origins[0], proxy=None) as ws:
+                await ws.send(json.dumps(dict(token=e.config.operator_token, agent_id=A)))
+                assert json.loads(await ws.recv())["run_id"]
+                await until(lambda: e.g.link.nodes[A].sync.control_state == "ACTIVE")
+
+                async def send(seq, kind, **params):
+                    await ws.send(json.dumps(dict(seq=seq, action=kind, **params)))
+                    return json.loads(await ws.recv())
+
+                await send(1, "arm")
+                await until(lambda: e.g.link.nodes[A].latest["armed"] and not e.g.link.manual.pending
+                            and e.g.link.manual.last_sample is not e.g.link.nodes[A].latest)
+                adapter = e.agents[A].adapter
+                adapter.motion_delay = 10
+                result = await send(2, "takeoff", alt_rel_m=2)
+                assert result["busy"] and result["history"][0]["action"] == "takeoff"
+                adapter.z = 0.6
+                await until(lambda: e.g.link.nodes[A].latest["in_air"])
+                adapter.motion_delay = 0
+                result = await send(3, action)
+                assert not result["error"] and result["history"][0]["outcome"] == "ACCEPTED"
+                assert result["history"][0]["action"] == action
+                await until(lambda: not e.g.link.manual.pending)
+            await until(lambda: e.s.current_main_run.status == "STOPPED")
+            await e.clean()
 
     asyncio.run(scenario())

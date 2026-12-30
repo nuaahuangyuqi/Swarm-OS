@@ -103,3 +103,42 @@ def test_capabilities():
         aggregate_effective_capabilities([], [], providers + [("p2", ["control.basic"])])
     with pytest.raises(ValueError):
         aggregate_effective_capabilities(["control.basic"], [], providers)
+
+
+def test_wire_limits():
+    from swarm_common import Sample, Stream
+
+    sample = dict(session_id="s", sample_seq=1, rel_alt_m=1, z_up_m=None, enu_pose=None,
+                  enu_vel={}, armed=False, in_air=False, flight_mode="", rc_override=False, updated_at_ms=0)
+    Sample(**sample, lat_deg=90, lon_deg=-180)
+    for change in (dict(lat_deg=-91), dict(lon_deg=181), dict(rel_alt_m=float("nan")),
+                   dict(enu_vel={"x": float("inf")})):
+        with pytest.raises(ValidationError):
+            Sample(**dict(sample, **change))
+    stream = dict(seq=1, context_epoch=1, timestamp_ms=0, run_id="r", payload={}, mode="position", frame="ENU")
+    Stream(**stream)
+    for change in (dict(seq=0), dict(frame="BODY_FLU")):
+        with pytest.raises(ValidationError):
+            Stream(**dict(stream, **change))
+
+
+def test_component_paths(tmp_path):
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    (agent / "agent.py").write_text("pass")
+    manifest = PackageManifest(**dict(BASE, components=dict(agent=dict(entrypoint="agent.agent:main"))))
+    helper = agent / "helper.py"
+    helper.write_text("x=1")
+    before = compute_component_hashes(tmp_path, manifest)
+    helper.write_text("x=2")
+    assert before != compute_component_hashes(tmp_path, manifest)
+    for name in ("missing.py", "../outside.py", ".venv/file.py", "__pycache__/file.py", "agent"):
+        manifest.shared_files = [name]
+        with pytest.raises(ValueError):
+            compute_component_hashes(tmp_path, manifest)
+    for change in (dict(kind="primitive", components=dict(ground=dict(entrypoint="g:main"))),
+                   dict(decision_mode="distributed"), dict(kind="primitive", decision_mode="distributed"),
+                   dict(components=dict(agent=dict(entrypoint="agent"))),
+                   dict(components=dict(agent=dict(entrypoint="../agent:main")))):
+        with pytest.raises(ValidationError):
+            PackageManifest(**dict(BASE, **change))

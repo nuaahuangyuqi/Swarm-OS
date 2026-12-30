@@ -2,6 +2,7 @@
 import asyncio
 import importlib.util
 import inspect
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,11 +28,29 @@ async def invoke(func, *args, timeout=0.3):
 
 def load_plugin(package):
     module, factory = package.manifest.components.agent.entrypoint.split(":")
-    path = package.directory.joinpath(*module.split(".")).with_suffix(".py")
-    spec = importlib.util.spec_from_file_location(package.summary.package_id, path)
+    root = package.directory.resolve()
+    path = root / (module if module.endswith(".py") else module.replace(".", "/"))
+    path = path / "__init__.py" if path.is_dir() else path.with_suffix(".py")
+    if not path.resolve().is_relative_to(root) or not path.is_file():
+        raise ValueError("无效的原语入口路径")
+    if compute_component_hashes(root, package.manifest) != package.summary.component_hashes:
+        raise ValueError("原语源码摘要已变化")
+    # 目录包需要注册父模块才能解析相对导入。按源码摘要隔离不同版本。
+    digest = package.summary.component_hashes["agent"].split(":")[-1]
+    name = f"_swarm_primitive_{package.summary.package_id.replace('.', '_')}_{digest}"
+    spec = importlib.util.spec_from_file_location(name, path)
     plugin = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(plugin)
-    return getattr(plugin, factory)()
+    sys.modules[name] = plugin
+    try:
+        spec.loader.exec_module(plugin)
+        return getattr(plugin, factory)()
+    except BaseException:
+        sys.modules.pop(name, None)
+        raise
+
+
+class PrimitiveInUse(ValueError):
+    pass
 
 
 class PackageStore:
@@ -93,7 +112,7 @@ class PackageStore:
     async def activate(self, package_id, capability, enabled=True):
         package = self.packages[package_id]
         item = package.summary
-        if "control.basic" in item.provided_capabilities and (not enabled or "control.basic" not in self.hardware):
+        if "control.basic" in item.provided_capabilities:
             raise ValueError("control.basic 仅由适配器提供")
         if item.kind != "primitive" or capability not in item.provided_capabilities:
             raise ValueError("原语与能力不匹配")
@@ -105,6 +124,14 @@ class PackageStore:
                 raise ValueError("缺少下层能力")
             self.plugins[package_id] = await invoke(load_plugin, package, timeout=1)
         elif not enabled and package_id in self.plugins:
+            remaining = set(self.hardware)
+            for name in self.plugins:
+                if name != package_id:
+                    remaining.update(self.packages[name].summary.provided_capabilities)
+            for name in self.plugins:
+                if name != package_id and not remaining.issuperset(
+                        self.packages[name].manifest.components.agent.required_capabilities):
+                    raise PrimitiveInUse("其他激活原语依赖此能力")
             await invoke(self.plugins[package_id].reset)
             del self.plugins[package_id]
         item.active_as_primitive = enabled

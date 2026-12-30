@@ -37,7 +37,8 @@ ssh "$air" 'mkdir -p ~/swarmos && id -nG'
 rsync -av --exclude='__pycache__/' --exclude='*.key' --exclude='.env' \
   --exclude='build/' --exclude='install/' --exclude='devel/' --exclude='log/' \
   --exclude='ground.yaml' --exclude='agent.yaml' --exclude='*.pem' \
-  environment.yml packages apps algo_packages configs ros_drivers "$air:swarmos/"
+  --exclude='node_modules/' \
+  environment.yml packages apps algo_packages configs ros_drivers "${air}:swarmos/"
 ssh "$air" 'cd ~/swarmos && ls configs && ls algo_packages'
 ```
 
@@ -45,7 +46,7 @@ ssh "$air" 'cd ~/swarmos && ls configs && ls algo_packages'
 
 ```bash
 rsync -av --exclude='__pycache__/' algo_packages/main_tasks/patrol_dual_area/ \
-  "$air:swarmos/algo_packages/main_tasks/patrol_dual_area/"
+  "${air}:swarmos/algo_packages/main_tasks/patrol_dual_area/"
 ```
 
 末尾的斜杠表示复制目录内容。以上命令保留目标旧文件。若版本删过文件，先比对清单，在干净目录重新部署，避免残留参与哈希。重启两端重新扫描，核对版本和摘要。不要把地面操作员口令或 TLS 私钥分发给机载机。
@@ -176,7 +177,7 @@ ground_url: "ws://192.168.1.10:8765"
 4. D 在隔离仿真网用 Bash 交互输入第一串，执行以下只读查询。检查两次结果。
 
 ```bash
-read -rsp 'Operator token: ' token; echo
+printf 'Operator token: '; stty -echo; read -r token; stty echo; echo
 base=http://192.168.1.10:8765/api
 curl -fsS -H "Authorization: Bearer $token" "$base/state" | python3 -m json.tool
 ```

@@ -1,6 +1,6 @@
 """按实际发给每个目标的 UTF-8 字节数核算，中转失败时明确拒绝可靠请求。"""
 import asyncio
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from time import monotonic
 
 from .delivery import DELIVERY_WINDOW_S, peer_ack
@@ -29,6 +29,8 @@ class Uplink:
 
     def send(self, msg, control, stream):
         if msg.msg_type == "peer.ack":
+            if not control or control.closed:
+                return "offline"
             return None if control.put(msg) else "queue"
         # 旧版本机 SDK 无 topic 参数，在出站时补齐线上必填字段。
         msg.payload.setdefault("topic", "default")
@@ -48,6 +50,11 @@ class Uplink:
 
 
 class Router:
+    @property
+    def forwarded(self):
+        # 实验观测端按切片读取快照。
+        return list(self._forwarded)
+
     def __init__(self, nodes, run):
         self.nodes, self.run = nodes, run
         self.closed = False
@@ -59,7 +66,7 @@ class Router:
         self.counts = Counter()
         self.receipts = {}
         self.expiry = {}
-        self.forwarded = []
+        self._forwarded = deque(maxlen=1024)
 
     def close(self):
         self.closed = True
@@ -145,7 +152,7 @@ class Router:
                 reject("global")
                 continue
             out.put(packet)
-            self.forwarded.append((monotonic(), target, msg.msg_id, nbytes))
+            self._forwarded.append((monotonic(), target, msg.msg_id, nbytes))
             self.counts["forwarded"] += 1
             if reliable:
                 key = target, msg.msg_id

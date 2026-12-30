@@ -15,7 +15,7 @@ from . import api
 from .link import GroundLink, now_ms
 from .preflight import GroundError
 from .registry import PackageRegistry
-from .scheduler import RunScheduler
+from .scheduler import RunScheduler, TERMINAL
 
 
 class GroundDaemon:
@@ -55,11 +55,16 @@ class GroundDaemon:
                     writer.cancel()
                     if self.server.router:
                         self.server.router.close()
-                    for task in self.scheduler.starting.values():
-                        task.cancel()
-                    await asyncio.gather(*self.scheduler.starting.values(), return_exceptions=True)
-                    await asyncio.gather(*self.scheduler.cleanup)
-                    await self.scheduler.supervisor.close()
+                    try:
+                        for task in self.scheduler.starting.values():
+                            task.cancel()
+                        await asyncio.gather(*self.scheduler.starting.values(), return_exceptions=True)
+                        results = await asyncio.gather(*self.scheduler.cleanup, return_exceptions=True)
+                        for result in results:
+                            if isinstance(result, Exception):
+                                logging.error("停机清理失败", exc_info=result)
+                    finally:
+                        await self.scheduler.supervisor.close()
 
     def snapshot(self):
         run = self.scheduler.current_main_run
@@ -79,25 +84,34 @@ class GroundDaemon:
 
     async def telemetry(self, msg):
         run = self.scheduler.find(msg.run_id)
+        if run and run.status in TERMINAL:
+            run = None
         if run and msg.target == "ground" and msg.payload.get("all") is True:
             now = time.monotonic()
             payload = {}
             for name in run.participants:
-                node = self.server.nodes[name]
+                node = self.server.nodes.get(name)
+                if node is None:
+                    continue
                 age = int((now - node.last_sample) * 1000) if node.latest and node.last_sample else None
                 online = node.online and not node.control.closed
                 payload[name] = dict(agent_id=name, sample=node.latest, online=online,
                                      fresh=online and age is not None and node.fresh, telemetry_age_ms=age)
         elif run and msg.target in run.participants:
-            payload = self.server.nodes[msg.target].latest or {"sample": None}
+            node = self.server.nodes.get(msg.target)
+            payload = (node and node.latest) or {"sample": None}
         else:
-            raise ValueError("遥测目标不属于本任务")
+            payload = {} if msg.payload.get("all") else {"sample": None}
         await self.local.send(msg.run_id, "telemetry.push", payload, reply_to=msg.msg_id)
 
     async def result(self, msg):
         # 地面组件与远端上报共用来源、任务有效期及首份结果检查。
         request = msg.model_copy(update={"payload": dict(host="ground", run_id=msg.run_id, result=msg.payload)})
-        status = self.scheduler.record("ground", request)
+        try:
+            status = self.scheduler.record("ground", request)
+        except ValueError:
+            logging.warning("1001 INVALID_SCHEMA: run.result %s", msg.msg_id)
+            status = "EXPIRED"
         await self.local.send(msg.run_id, "run.result_ack", {"status": status}, reply_to=msg.msg_id)
 
     async def control(self, msg):
@@ -111,13 +125,7 @@ class GroundDaemon:
             return await self.local.control_result(msg, "REJECTED", error_code=1001)
         try:
             if msg.msg_type == "control.stream":
-                node = self.link.authorized(msg.target, run)
-                if node.stream and not node.stream.closed and node.control.last_peer_ping:
-                    node.down_seq += 1
-                    frame = data.model_dump()
-                    frame.update(context_epoch=node.epoch, seq=node.down_seq, timestamp_ms=now_ms())
-                    self.server.stamp(node, frame, node.control, time.monotonic())
-                    node.stream.send("control.stream", frame, run_id=run.run_id)
+                self.link.stream(msg.target, run, data)
                 return
             reply = await self.link.command(msg.target, run, data.capability, data.action,
                                             data.params, data.ttl_ms, data.cmd_id)

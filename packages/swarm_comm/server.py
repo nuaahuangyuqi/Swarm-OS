@@ -4,6 +4,7 @@ import logging
 import secrets
 import time
 from collections import deque
+from contextlib import suppress
 
 from pydantic import ValidationError
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -33,7 +34,7 @@ class NodeSession:
 
     @property
     def online(self):
-        return bool(self.control and now() - self.control.last_seen <= 5)
+        return bool(not self.conflict and self.control and not self.control.closed and now() - self.control.last_seen <= 5)
 
     @property
     def fresh(self):
@@ -113,12 +114,19 @@ class GroundServer:
     def usable(self, node, msg, control):
         return check_freshness(msg, control, node.config, node.trace)
 
+    @staticmethod
+    async def close_previous(channel):
+        if channel and not channel.closed:
+            channel.close()
+            with suppress(WebSocketDisconnect, OSError, RuntimeError):
+                await channel.socket.close(1000)
+
     async def reject_hello(self, ws, msg, reason):
         ack = Welcome(accepted=False, reason=reason, ground_boot_id=self.boot, link_session_id="",
                       reconcile_action="REVOKE_AND_STOP", expected_run_id=None,
                       server_time_ms=time.time_ns() // 1_000_000)
         reply = Envelope(sender="ground", target=msg.sender, msg_type="ground.hello_ack",
-                         reply_to=msg.msg_id, payload=ack.model_dump())
+                         reply_to=msg.msg_id, payload=ack.wire(legacy="device_type" not in msg.payload))
         await ws.send_text(reply.model_dump_json())
         await ws.close(1008)
 
@@ -137,6 +145,7 @@ class GroundServer:
                 return
             restarted = node.boot is not None and node.boot != hello.agent_boot_id
             if not node.register(hello.agent_boot_id):
+                await asyncio.gather(self.close_previous(node.control), self.close_previous(node.stream))
                 self.events.append("DUPLICATE_AGENT_CONFLICT")
                 self.on_event(dict(code="DUPLICATE_AGENT_CONFLICT", severity="CRITICAL",
                                    source=node.name, title="重复代理身份冲突"))
@@ -156,12 +165,8 @@ class GroundServer:
         ch.socket = ws
         node.connections += 1
         try:
-            if previous and not previous.closed:
-                previous.close()
-                await previous.socket.close(1000)
-            if old and not old.closed:
-                old.close()
-                await old.socket.close(1000)
+            await self.close_previous(previous)
+            await self.close_previous(old)
             if node.control is not ch:
                 return
             action, expected = ("KEEP_AND_SYNC", self.run_id)
@@ -176,7 +181,7 @@ class GroundServer:
                 self.recovery.connected(node, ch)
 
             async def receive(frame):
-                if ch is not node.control:
+                if node.conflict or ch is not node.control:
                     return
                 if frame.msg_type in ("run.start_ack", "run.stop_ack"):
                     node.epoch = max(node.epoch, frame.payload["context_epoch"])
@@ -246,6 +251,8 @@ class GroundServer:
                 ch.send("control.stream", data, run_id=run)
 
         async def receive(msg):
+            if node.conflict:
+                return
             if self.router and msg.msg_type == "peer.msg":
                 if ch is node.stream and control is node.control:
                     self.router.route(node, msg, True)
@@ -266,9 +273,7 @@ class GroundServer:
                 self.on_sample(node, data)
 
         try:
-            if old and not old.closed:
-                old.close()
-                await old.socket.close(1000)
+            await self.close_previous(old)
             jobs = [periodic(1 / self.config.stream_hz, send)]
             if "transport" in ws.scope:
                 jobs.append(watchdog(ch, ws.scope["transport"], node.trace, node.config))

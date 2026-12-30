@@ -11,7 +11,7 @@ from swarm_common.coords import LocalFrameOffset
 class AgentConfig:
     agent_id: str
     device_id: str
-    device_token: str
+    device_token: str = field(repr=False)
     source_type: str
     adapter_type: str
     ground_url: str
@@ -30,6 +30,8 @@ def load_config(path: Path | str) -> AgentConfig:
     base = path.parent.parent if path.parent.name == "configs" else path.parent
     data = yaml.safe_load(path.read_text(encoding="utf-8"))
     data["comm_config"] = CommConfig(**data.get("comm_config", {}))
+    if data.get("tls_ca_cert"):
+        data["tls_ca_cert"] = str((path.parent / data["tls_ca_cert"]).resolve())
     for key in ("packages_dir", "builtin_primitives_dir"):
         data[key] = (base / data[key]).resolve()
     if data.get("local_frame_offset") is not None:

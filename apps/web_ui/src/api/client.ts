@@ -2,9 +2,22 @@ import { readSetting } from '../utils/storage'
 import type { Geometry } from '../map/types'
 
 export type Config = { url: string; token: string }
+export function groundUrl(value: string) {
+  try {
+    if (!/^https?:\/\/[^\s\\/?#]+\/?$/i.test(value)) return undefined
+    const url = new URL(value)
+    if (!url.username && !url.password && !url.hostname.includes('%')) return url
+  } catch {
+    return undefined
+  }
+}
+
+const savedUrl = readSetting('ground_url')
+const origin = groundUrl(savedUrl || '')?.origin
+// 地址损坏时，不能把原站凭据发送到回退地址。
 export const defaults = {
-  url: readSetting('ground_url') || 'http://127.0.0.1:8765',
-  token: readSetting('operator_token') || 'replace-with-operator-token',
+  url: origin ?? 'http://127.0.0.1:8765',
+  token: (origin && readSetting('operator_token')) || 'replace-with-operator-token',
 }
 export type Sample = {
   session_id: string
@@ -135,7 +148,7 @@ export type Check = {
 export type Ack = { outcome?: string; status?: string; error_code?: number; message?: string }
 export type Scope = 'DEVICE' | 'TASK'
 export class GroundError extends Error {
-  constructor(readonly body: Check) {
+  constructor(readonly body: Check, readonly path = '') {
     super([body.error_code, body.agent_id, body.message].filter(Boolean).join(' · '))
   }
 }
@@ -157,7 +170,7 @@ export function client({ url, token }: Config) {
       body: JSON.stringify(body),
     })
     const data = await res.json()
-    if (!res.ok) throw new GroundError({ ...data, ok: false, agent_id: data.detail?.agent_id })
+    if (!res.ok) throw new GroundError({ ...data, ok: false, agent_id: data.detail?.agent_id }, path)
     return data
   }
   const agent = (id: string, path: string, body = {}) =>
@@ -200,6 +213,13 @@ export const eligible = (a: Agent) =>
   !a.reconciling &&
   a.telemetry_freshness === 'FRESH' &&
   a.telemetry?.rc_override === false
+export const canRestResume = (run: Run | null, a: Agent) =>
+  eligible(a) &&
+  a.control_state === 'HOLDING' &&
+  run?.status === 'RUNNING' &&
+  run.package_id !== 'pkg.builtin.manual_control' &&
+  Boolean(run.participants[a.agent_id])
+
 export function phrase(a: Agent) {
   if (!a.agent_online) return '离线'
   if (a.conflict) return '冲突'

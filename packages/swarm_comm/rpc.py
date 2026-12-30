@@ -1,5 +1,6 @@
 """离散请求的配对、断开清理与执行端幂等。"""
 import asyncio
+import logging
 import json
 import time
 from collections import OrderedDict
@@ -87,7 +88,13 @@ class Ledger:
     def __init__(self):
         self.active = {}
         self.cache = OrderedDict()
-        self.watermark = {}
+        self.watermark = OrderedDict()
+
+    def clear_run(self, run_id):
+        for records in (self.watermark, self.cache):
+            for key in list(records):
+                if key[0] == run_id:
+                    del records[key]
 
     async def dispatch(self, sender, target, cmd: Command, received, execute):
         key = cmd.run_id, cmd.cmd_id
@@ -106,10 +113,17 @@ class Ledger:
         if (time.monotonic() - received) * 1000 > cmd.ttl_ms:
             return reject(cmd, 6005, "TTL_EXPIRED")
         self.watermark[scope] = cmd.cmd_seq
+        self.watermark.move_to_end(scope)
+        if len(self.watermark) > 256:
+            self.watermark.popitem(last=False)
         future = asyncio.get_running_loop().create_future()
         self.active[key] = fingerprint, future
         try:
-            ack = await execute(cmd)
+            try:
+                ack = await execute(cmd)
+            except Exception:
+                logging.exception("控制执行失败 %s", cmd.cmd_id)
+                ack = reject(cmd, 5003)
             self.cache[key] = fingerprint, ack
             if len(self.cache) > 128:
                 self.cache.popitem(last=False)

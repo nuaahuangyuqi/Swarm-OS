@@ -47,7 +47,7 @@ export class CesiumMapEngine implements IMapEngine {
   private gridLines?: PolylineCollection;
   private gridMarkers: Entity[] = [];
   private gridSignature = '';
-  private draftLine!: Polyline;
+  private draftLine?: Polyline;
   private enuFrame!: Matrix4;
   private entities = new Map<string, Entity>();
   private selections = new Map<string, EntitySelection>();
@@ -55,7 +55,9 @@ export class CesiumMapEngine implements IMapEngine {
   private modelFailures = new Set<string>();
   private labelImages = new Map<string, HTMLCanvasElement>();
   private shapeSignatures = new Map<string, string>();
-  private aircraftLines!: PolylineCollection;
+  private aircraftLines?: PolylineCollection;
+  private trackLines?: PolylineCollection;
+  private tracks = new Map<string, { line: Polyline; length: number; tail: PointENU }>();
   private aircraft = new Map<string, Aircraft>();
   private movingAircraft = new Set<string>();
   private followed?: { id: string; position: Cartesian3 };
@@ -80,6 +82,7 @@ export class CesiumMapEngine implements IMapEngine {
     this.updateEnuFrame();
     // 动态投影在局部米制坐标下写入同一批图元，避免近景精度损失和异步重建带来的跳动。
     this.aircraftLines = viewer.scene.primitives.add(new C.PolylineCollection({ modelMatrix: this.enuFrame }));
+    this.trackLines = viewer.scene.primitives.add(new C.PolylineCollection({ modelMatrix: this.enuFrame }));
     const drawing = viewer.scene.primitives.add(new C.PolylineCollection());
     this.draftLine = drawing.add({ show: false, width: 2, material: C.Material.fromType('PolylineDash', {
       color: C.Color.fromCssColorString(mapColors.dark.cyan), dashLength: 14,
@@ -117,14 +120,28 @@ export class CesiumMapEngine implements IMapEngine {
     this.host?.removeEventListener('wheel', this.interruptFlight, true);
     this.events?.destroy();
     if (this.viewer && !this.viewer.isDestroyed()) this.viewer.destroy();
-    this.viewer = undefined;
+    this.viewer = this.events = this.callbacks = this.host = this.scene = undefined;
+    this.aircraftLines = this.trackLines = this.draftLine = this.gridLines = this.followed = undefined;
+    this.gridMarkers = [];
+    this.gridSignature = '';
+    this.mode = '3d';
+    this.preset = 'dark-grid';
+    this.gridVisible = true;
+    this.lastCamera = this.lastMove = 0;
+    this.tracks.clear();
+    this.aircraft.clear();
+    this.movingAircraft.clear();
+    this.modelFailures.clear();
+    this.selections.clear();
+    this.shapeSignatures.clear();
+    this.labelImages.clear();
     this.entities.clear();
     this.models.clear();
   }
 
   render(scene: MapSceneSnapshot) {
     const viewer = this.viewer;
-    if (!viewer) return;
+    if (!viewer || !this.aircraftLines || !this.trackLines || !this.draftLine) return;
     const first = !this.scene || (!this.scene.drones.length && scene.drones.length > 0);
     const sampledAt = performance.now();
     const changed = JSON.stringify(originOf(this.scene)) !== JSON.stringify(originOf(scene));
@@ -134,6 +151,7 @@ export class CesiumMapEngine implements IMapEngine {
     if (changed) {
       this.updateEnuFrame();
       this.aircraftLines.modelMatrix = this.enuFrame;
+      this.trackLines.modelMatrix = this.enuFrame;
       this.followed = undefined;
     }
     if (themeChanged) {
@@ -142,6 +160,7 @@ export class CesiumMapEngine implements IMapEngine {
       viewer.scene.backgroundColor = background;
     }
     const live = new Set<string>();
+    const liveTracks = new Set<string>();
     let redraw = themeChanged || changed;
     const wasDrawing = this.draftLine.show;
     this.draftLine.show = scene.draft.length > 1;
@@ -155,6 +174,20 @@ export class CesiumMapEngine implements IMapEngine {
     for (const shape of sceneShapes(scene)) {
       if (!shape.points.length) continue;
       const id = shape.key;
+      if (id.startsWith('track-')) {
+        liveTracks.add(id);
+        const tail = shape.points[shape.points.length - 1];
+        const previous = this.tracks.get(id);
+        // 滑动窗口满后长度不变，追加采样仍会替换尾点。
+        if (!previous || previous.length !== shape.points.length || previous.tail !== tail || themeChanged) {
+          const line = previous?.line ?? this.trackLines.add({ id, width: 2, material: C.Material.fromType('Color') });
+          line.material.uniforms.color = C.Color.fromCssColorString(shape.color);
+          line.positions = shape.points.map(p => new C.Cartesian3(p.x, p.y, p.z));
+          this.tracks.set(id, { line, length: shape.points.length, tail });
+          redraw = true;
+        }
+        continue;
+      }
       live.add(id);
       const signature = JSON.stringify(shape);
       if (changed || this.shapeSignatures.get(id) !== signature) {
@@ -186,6 +219,11 @@ export class CesiumMapEngine implements IMapEngine {
       if (id === 'draft') shape.points.forEach((point, index) => mark('draft-vertex-' + index, {
         position: this.cartesian(point), point: { pixelSize: 8, color: C.Color.CYAN, disableDepthTestDistance: Infinity },
       }));
+    }
+    for (const [id, track] of this.tracks) if (!liveTracks.has(id)) {
+      this.trackLines.remove(track.line);
+      this.tracks.delete(id);
+      redraw = true;
     }
     const droneKeys = new Set<string>();
     for (const drone of scene.drones) {
@@ -224,7 +262,7 @@ export class CesiumMapEngine implements IMapEngine {
     const center = this.centerOnGround();
     const height = viewer.camera.positionCartographic.height;
     this.mode = mode;
-    this.aircraftLines.show = mode === '3d';
+    this.aircraftLines!.show = mode === '3d';
     this.followed = undefined;
     if (mode === '2d') viewer.scene.morphTo2D(0);
     else viewer.scene.morphTo3D(0);
@@ -414,18 +452,23 @@ export class CesiumMapEngine implements IMapEngine {
         from: pose, to: pose, pose, startedAt: 0, style: '', blendMs: initialPoseIntervalMs,
         lastSample: drone, lastSampleAt: sampledAt, sampleIntervalMs: initialPoseIntervalMs,
         position: new C.ConstantPositionProperty(), rotation: new C.ConstantProperty(),
-        stem: this.aircraftLines.add({ id, width: 2, show: false, material: C.Material.fromType('Color') }),
-        footprint: this.aircraftLines.add({ id, width: 2, loop: true, material: C.Material.fromType('Color') }),
+        stem: this.aircraftLines!.add({ id, width: 2, show: false, material: C.Material.fromType('Color') }),
+        footprint: this.aircraftLines!.add({ id, width: 2, loop: true, material: C.Material.fromType('Color') }),
       };
       this.aircraft.set(id, aircraft);
       reproject = true;
     }
-    // 地图也可能因选择或相机状态重绘，只有新的遥测对象才计入到达周期。
-    if (aircraft.lastSample !== drone) {
+    // 选择和相机重绘会重新构造对象，采样周期只按会话和序号更新。
+    const restarted = aircraft.lastSample.sessionId !== drone.sessionId;
+    if (restarted || aircraft.lastSample.sampleSeq !== drone.sampleSeq) {
+      if (restarted) {
+        aircraft.sampleIntervalMs = initialPoseIntervalMs;
+        reproject = true;
+      }
       const dt = sampledAt - aircraft.lastSampleAt;
       aircraft.lastSample = drone;
       aircraft.lastSampleAt = sampledAt;
-      if (dt > 0 && dt <= maxPoseBlendMs * 2) {
+      if (!restarted && dt > 0 && dt <= maxPoseBlendMs * 2) {
         const observed = Math.min(maxPoseBlendMs, dt);
         aircraft.sampleIntervalMs += (observed - aircraft.sampleIntervalMs) * .25;
       }
@@ -466,6 +509,7 @@ export class CesiumMapEngine implements IMapEngine {
     this.mark(id, { position: aircraft.position, billboard: {
       image: flat ? droneHeadingMarker(online, selected, this.scene?.theme) : '/icons/uav.svg',
       width: size, height: size, sizeInMeters: !flat, show: billboard,
+      alignedAxis: flat ? C.Cartesian3.ZERO : C.Cartesian3.UNIT_Z,
       color: flat ? C.Color.WHITE : color, rotation: aircraft.rotation, disableDepthTestDistance: Infinity,
     } });
     this.mark(id + '-label', { position: aircraft.position, billboard: label ? {

@@ -56,6 +56,7 @@ class DronePx4Node(Node):
         # not share the default 50051 or one silently reads the other's state.
         self.declare_parameter("mavsdk_server_port", 50051)
         self.declare_parameter("command_timeout_s", 0.3)
+        self.declare_parameter("max_vertical_speed_m_s", 1.0)
         self.declare_parameter("max_speed_m_s", 3.0)
         self.declare_parameter("max_yaw_rate_rad_s", 1.5)
         self.declare_parameter("simulation", False)
@@ -66,6 +67,7 @@ class DronePx4Node(Node):
         self.declare_parameter("arm_require_global_position", True)
         uri = self.get_parameter("connection_uri").get_parameter_value().string_value
         timeout = self.get_parameter("command_timeout_s").value
+        max_vertical = self.get_parameter("max_vertical_speed_m_s").value
         max_speed = self.get_parameter("max_speed_m_s").value
         max_yaw = self.get_parameter("max_yaw_rate_rad_s").value
         self._simulation = self.get_parameter("simulation").get_parameter_value().bool_value
@@ -80,7 +82,7 @@ class DronePx4Node(Node):
 
         self._lock = threading.Lock()
         self._snapshot = Snapshot()
-        self._commands = CommandStore(timeout, max_speed, max_yaw)
+        self._commands = CommandStore(timeout, max_speed, max_yaw, max_vertical)
         self._connection = MavsdkConnection(
             uri,
             self._on_telemetry,
@@ -121,10 +123,11 @@ class DronePx4Node(Node):
         if self._shutting_down:
             return
         with self._lock:
-            self._snapshot.connected = connected
-            self._snapshot.connection_status = status
-            if not connected:
-                self._snapshot.flight_phase = ""
+            if connected:
+                self._snapshot.connected = True
+                self._snapshot.connection_status = status
+            else:
+                self._snapshot = Snapshot(connected=False, connection_status=status)
         if connected:
             self.get_logger().info(status)
             if self._connection.system and self._offboard is None:
@@ -229,15 +232,16 @@ class DronePx4Node(Node):
             return False, str(exc)
 
     def _arm(self, request, response):
-        if not self._snapshot.connected:
+        snapshot = self._snapshot_copy()
+        if not snapshot.connected:
             response.success = False
             response.message = "PX4 is not connected"
             return response
         if request.data:
-            health = self._snapshot.health
-            if health is not None and not self._armable(health):
+            health = snapshot.health
+            if not self._armable(health):
                 response.success = False
-                response.message = "PX4 not ready to arm: " + self._arm_blockers(health)
+                response.message = "PX4 not ready to arm: " + (self._arm_blockers(health) if health else "health unknown")
                 return response
             future = self._connection.submit(self._connection.system.action.arm())
         else:
@@ -254,6 +258,8 @@ class DronePx4Node(Node):
         """
         if health is None:
             return False
+        if self._arm_require_global_position:
+            return bool(health.is_armable)
         if not (
             health.is_gyrometer_calibration_ok
             and health.is_accelerometer_calibration_ok
@@ -261,8 +267,6 @@ class DronePx4Node(Node):
             and health.is_local_position_ok
         ):
             return False
-        if self._arm_require_global_position:
-            return bool(health.is_global_position_ok and health.is_home_position_ok)
         return True
 
     def _arm_blockers(self, health) -> str:
@@ -283,7 +287,7 @@ class DronePx4Node(Node):
         return ", ".join(checks) if checks else "preflight checks failed (check RC/safety switch)"
 
     def _takeoff(self, request, response):
-        if not self._snapshot.connected:
+        if not self._snapshot_copy().connected:
             response.accepted = False
             response.message = "PX4 is not connected"
             return response
@@ -318,9 +322,16 @@ class DronePx4Node(Node):
         response.success, response.message = self._result(future, timeout=8.0)
         return response
 
-    async def _land_async(self):
+    async def _stop_before_protection(self):
+        # 等待在途启动失效。退控失败也必须继续请求飞控悬停或降落。
         if self._offboard:
-            await self._offboard.stop()
+            try:
+                await self._offboard.stop()
+            except Exception as exc:
+                self.get_logger().warning(f"could not stop offboard before protective action: {exc}")
+
+    async def _land_async(self):
+        await self._stop_before_protection()
         await self._connection.system.action.land()
 
     def _hold(self, _request, response):
@@ -331,14 +342,13 @@ class DronePx4Node(Node):
 
     async def _hold_async(self):
         system = self._connection.system
-        if not self._snapshot.connected or system is None:
+        if not self._snapshot_copy().connected or system is None:
             raise RuntimeError("PX4 is not connected")
-        if self._offboard and self._offboard.active:
-            await self._offboard.stop()
+        await self._stop_before_protection()
         await system.action.hold()
 
     def _offboard_control(self, request, response):
-        if not self._snapshot.connected or self._offboard is None:
+        if not self._snapshot_copy().connected or self._offboard is None:
             response.success = False
             response.message = "PX4 is not connected"
             return response
@@ -353,11 +363,12 @@ class DronePx4Node(Node):
                 "flight controller reboot is not supported in simulation (SITL)"
             )
             return response
-        if not self._snapshot.connected or self._connection.system is None:
+        snapshot = self._snapshot_copy()
+        if not snapshot.connected or self._connection.system is None:
             response.success = False
             response.message = "PX4 is not connected"
             return response
-        if self._snapshot.in_air or self._snapshot.armed:
+        if snapshot.in_air or snapshot.armed:
             response.success = False
             response.message = "refusing to reboot while armed or airborne; disarm first"
             return response

@@ -285,3 +285,289 @@ def test_ui_event_ring_and_slow_clients(ground):
         assert [SystemEvent.model_validate(x).code for x in store.recent_events] == list(range(1, 501))
 
     asyncio.run(scenario())
+
+
+def test_manual_px4_offboard_gate(ground):
+    from swarm_ground.manual import Session, Sticks
+
+    session = Session(ground, NAME, Mock(run_id="run-manual"))
+    ground.link.identity[NAME] = {"adapter_type": "px4_bridge"}
+    ground.link.stream = Mock(return_value=True)
+    health = {"offboard": False}
+    node = Mock(epoch=1, latest={"flight_health": health, "flight_mode": "HOLD"})
+    neutral = Sticks(forward=0, left=0, up=0, yaw=0)
+    move = Sticks(forward=1, left=0, up=0, yaw=0)
+    assert not session.velocity(node, neutral)
+    assert session.velocity(node, move)
+    health["offboard"] = True
+    assert session.velocity(node, move)
+    node.latest["flight_mode"] = "OFFBOARD"
+    assert not session.velocity(node, move)
+    health["offboard"] = False
+    assert session.velocity(node, neutral)
+    assert ground.link.stream.call_count == 2
+
+
+def running_main(ground):
+    from swarm_common.models import RunInputs
+    from swarm_ground.scheduler import make_run
+
+    pkg = ground.registry.packages["pkg.mock.central"]
+    inputs = RunInputs(spatial=dict(type="none", frame="LOCAL_ENU", points=[]))
+    run = make_run("r", pkg, [NAME], inputs, None)
+    run.status = run.instances["ground"].status = "RUNNING"
+    ground.scheduler.current_main_run = run
+    ground.link.state.run = run.run_id
+    ground.scheduler.epochs[NAME] = ground.link.nodes[NAME].epoch = 2
+    return run
+
+
+@pytest.mark.parametrize("scope,conflict", [("TASK", False), ("DEVICE", True)])
+def test_unreachable_emergency_reconciles(ground, scope, conflict):
+    import time
+
+    async def scenario():
+        run = running_main(ground)
+        link = ground.link
+        if conflict:
+            node = link.nodes[NAME]
+            node.conflict = True
+            node.control = Mock(last_seen=time.monotonic(), closed=False)
+        reply = await link.emergency(NAME, scope, "hold", run.run_id if scope == "TASK" else None)
+        assert reply["outcome"] == "NOT_SENT" and run.status == "STOPPING"
+        assert link.state.run is None and NAME in link.state.cleaning
+        old = State(context_epoch=2, control_state="ACTIVE", active_run_id=run.run_id,
+                    active_motion_source=None, device_connected=True, effective_capabilities=[], running_instances=[])
+        assert link.state.reconcile(NAME, old, False) == ("REVOKE_AND_STOP", run.run_id)
+        await asyncio.gather(*ground.scheduler.cleanup)
+        assert run.status == "STOPPED"
+
+    asyncio.run(scenario())
+
+
+def test_offline_command_requires_authorization(ground):
+    async def scenario():
+        run = running_main(ground)
+        link = ground.link
+
+        async def denied(code, name=NAME):
+            with pytest.raises(GroundError) as exc:
+                await link.command(name, run, "control.basic", "hold", {})
+            assert exc.value.body["error_code"] == code
+
+        run.status = "STARTING"
+        await denied(5002)
+        run.status = "RUNNING"
+        assert (await link.command(NAME, run, "control.basic", "hold", {})).outcome == "NOT_SENT"
+        await denied(6001, "agt-sim02")
+        link.state.cleaning[NAME] = {}
+        await denied(6001)
+        link.state.cleaning.clear()
+        node = link.nodes[NAME]
+        node.conflict = True
+        await denied(6001)
+        node.conflict = False
+        node.epoch += 1
+        await denied(6001)
+        del link.nodes[NAME]
+        await denied(6001)
+        run.status = "STOPPED"
+        await denied(6001)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("service", [False, True])
+def test_late_process_exit_unlocks(ground, service):
+    async def scenario():
+        run = running_main(ground)
+        scheduler = ground.scheduler
+        if service:
+            run.kind = "service"
+            scheduler.active_services[run.run_id] = run
+            scheduler.current_main_run = None
+            ground.link.rpc = AsyncMock()
+        scheduler.supervisor.children[run.run_id] = Mock()
+        scheduler.supervisor.stop = AsyncMock(side_effect=TimeoutError)
+        with pytest.raises(RuntimeError, match="未回收"):
+            await scheduler.stop(run.run_id)
+        assert run.status == "STOPPING" and run.run_id not in scheduler.stopping
+        scheduler.supervisor.children.pop(run.run_id)
+        scheduler.exited(run, -9)
+        assert run.status == "STOPPED" and run.ended_at_ms
+        assert scheduler.terminal_status[run.run_id] == "STOPPED"
+        assert not scheduler.uses_device(NAME)
+        if service:
+            assert run.run_id not in scheduler.active_services and run.run_id in scheduler.ended_services
+
+    asyncio.run(scenario())
+
+
+def test_lifespan_closes_after_cleanup_failure(ground):
+    async def scenario():
+        ground.scheduler.supervisor.close = AsyncMock()
+        async with ground.lifespan(ground.app):
+            task = asyncio.create_task(AsyncMock(side_effect=RuntimeError("cleanup"))())
+            ground.scheduler.cleanup.add(task)
+        ground.scheduler.supervisor.close.assert_awaited_once()
+        assert isinstance(task.exception(), RuntimeError)
+
+    asyncio.run(scenario())
+
+
+def test_manual_unknown_and_stream_loss(ground):
+    from swarm_comm.rpc import RpcResult
+    from swarm_ground.manual import Request, Session, blocked, send_json
+
+    async def scenario():
+        session = Session(ground, NAME, running_main(ground))
+        health = dict(flight_phase="taking_off", landed=False)
+        node = Mock(fresh=True, sync=Mock(device_connected=True, control_state="ACTIVE"),
+                    latest=dict(flight_health=health, armed=True, in_air=False, rc_override=False))
+        for action in ("hold", "land"):
+            assert not blocked(node, action)
+        health["landed"] = True
+        assert blocked(node, "land")
+        ground.link.command = AsyncMock(side_effect=[
+            RpcResult("TIMEOUT_UNKNOWN"), RpcResult("NOT_SENT"), RpcResult("REJECTED"),
+            GroundError(6001, "lost"), RpcResult("ACCEPTED")])
+        land = Request(seq=1, action="land")
+        assert "人工核对" in await session.command(land)
+        assert session.pending is None
+        for _ in range(2):
+            await session.command(land)
+            assert session.pending is None
+        with pytest.raises(GroundError):
+            await session.command(land)
+        assert session.pending is None
+        await session.command(Request(seq=2, action="hold"))
+        assert session.pending["action"] == "hold"
+        session.velocity = Mock(return_value="")
+        for channel in (None, Mock(closed=True), Mock(closed=False, pings={}, queue=asyncio.Queue())):
+            with pytest.raises(GroundError):
+                await session.center(Mock(stream=channel))
+        with pytest.raises(TimeoutError):
+            await send_json(Mock(send_json=lambda data: asyncio.Event().wait()), {})
+
+    asyncio.run(scenario())
+
+
+def test_service_grace_and_stopping(ground):
+    import time
+
+    scheduler = ground.scheduler
+    info = ground.registry.packages["pkg.mock.perception"].identity()
+    services = ground.link.state.service_instances
+    services[NAME, "svc"] = info
+    scheduler.recover_services(NAME)
+    run = scheduler.active_services["svc"]
+    scheduler.service_grace["svc"] = {NAME: time.monotonic() + 2}
+    services.clear()
+    scheduler.check_services(NAME)
+    assert run.status == "RUNNING" and run.instances[NAME].status == "RUNNING"
+    services[NAME, "svc"] = info
+    scheduler.observe(ground.link.nodes[NAME], Mock())
+    assert not scheduler.service_grace["svc"]
+    run.status = run.instances[NAME].status = "STOPPING"
+    scheduler.recover_services(NAME)
+    assert run.instances[NAME].status == "STOPPING"
+    scheduler.ended_services.append("old")
+    channel = Mock()
+    ground.link.stop_orphans(channel, [dict(run_id="old", kind="service")])
+    assert channel.send.call_args.args[0] == "run.stop" and channel.send.call_args.kwargs["run_id"] == "old"
+
+
+def test_stale_start_snapshot_and_removed_device(ground):
+    run = running_main(ground)
+    run.status = "STARTING"
+    node = ground.link.nodes[NAME]
+    before = run.participants[NAME].status
+    ground.scheduler.observe(node, Mock(active_run_id="old", control_state="DETACHED"))
+    assert run.participants[NAME].status == before
+    ground.local.send = AsyncMock()
+    del ground.link.nodes[NAME]
+    msg = Mock(run_id="r", target=NAME, payload={}, msg_id="m")
+    asyncio.run(ground.telemetry(msg))
+    assert ground.local.send.call_args.args[2] == {"sample": None}
+    asyncio.run(ground.result(msg))
+    assert ground.local.send.call_args.args[2] == {"status": "EXPIRED"}
+
+
+@pytest.mark.parametrize("changes", [
+    dict(operator_token=""), dict(operator_token="a b"), dict(devices={NAME: "非 ASCII"}),
+    dict(devices={NAME: ""}), dict(devices={"bad id": "abc"}), dict(ssl_certfile="cert", ssl_keyfile=None),
+])
+def test_config_credentials(tmp_path, changes):
+    import yaml
+
+    data = yaml.safe_load((ROOT / "configs/ground.example.yaml").read_text())
+    path = tmp_path / "ground.yaml"
+    path.write_text(yaml.safe_dump(dict(data, **changes)))
+    with pytest.raises(ValueError):
+        load_config(path)
+
+
+@pytest.mark.parametrize("reason,code", [("conflict", 2003), ("cleaning", 2003), ("busy", 5001)])
+def test_primitive_exclusion(ground, reason, code):
+    import json
+
+    if reason == "busy":
+        running_main(ground)
+    elif reason == "conflict":
+        ground.link.nodes[NAME].conflict = True
+    else:
+        ground.link.state.cleaning[NAME] = {}
+    scope = dict(type="http", http_version="1.1", method="POST", scheme="http", query_string=b"",
+                 path=f"/api/agents/{NAME}/primitives",
+                 headers=[(b"authorization", ("Bearer " + ground.config.operator_token).encode()),
+                          (b"content-type", b"application/json")])
+    body = dict(capability="control.l2_waypoint", package_id="pkg.builtin.waypoint", version="1.0.0", enabled=False)
+    receive = AsyncMock(return_value=dict(type="http.request", body=json.dumps(body).encode()))
+    send = AsyncMock()
+    asyncio.run(ground.app(scope, receive, send))
+    assert json.loads(send.call_args.args[0]["body"])["error_code"] == code
+
+
+@pytest.mark.parametrize("remove", [True, False])
+def test_pending_rpc_offline(ground, remove):
+    from swarm_comm.channel import Channel
+
+    async def scenario():
+        link = ground.link
+        node = link.nodes[NAME]
+        node.control = ch = Channel("ground", NAME, AsyncMock(), Mock())
+        ch.socket = AsyncMock()
+        link.cmd_seq["r", "ground", NAME] = 2
+        request = asyncio.create_task(link.rpc(NAME, "run.stop", "r"))
+        await asyncio.sleep(0)
+        assert link.pending
+        if remove:
+            await link.disconnect(node, remove=True)
+            assert not link.cmd_seq
+        else:
+            ch.close()
+            node.control = None
+            ground.server.on_event(dict(code="AGENT_OFFLINE", source=NAME))
+        with pytest.raises(GroundError) as exc:
+            await asyncio.wait_for(request, 0.2)
+        assert exc.value.body["error_code"] == 2001 and not link.pending
+
+    asyncio.run(scenario())
+
+
+def test_close_all_children(ground, caplog):
+    supervisor = ground.scheduler.supervisor
+    supervisor.children = {"first": Mock(), "second": Mock()}
+    supervisor.stop = AsyncMock(side_effect=[TimeoutError(), None])
+    asyncio.run(supervisor.close())
+    assert supervisor.stop.await_count == 2 and "first" in caplog.text
+
+
+def test_failsafe_gate(ground):
+    data = view()
+    data["telemetry"]["flight_health"] = {"failsafe": True}
+    with pytest.raises(GroundError) as exc:
+        preflight(ground.registry, {NAME: data}, "pkg.mock.central", [NAME])
+    assert exc.value.body["error_code"] == 2004
+    data["telemetry"]["flight_health"]["failsafe"] = None
+    preflight(ground.registry, {NAME: data}, "pkg.mock.central", [NAME])

@@ -8,5 +8,5 @@ inputs:
 components:
   agent:
     entrypoint: "agent.main:main"
-    required_capabilities: [control.l1_position]
+    required_capabilities: [control.l1_position, telemetry.pose]
     provided_capabilities: [control.l2_waypoint]

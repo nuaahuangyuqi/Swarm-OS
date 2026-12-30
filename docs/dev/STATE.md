@@ -1,16 +1,16 @@
 # STATE.md · 开发热记忆（唯一进度真相）
 
 - **初始审计基线**：Git `c23257111c4ff2a6d738848ef6860fc4143358ea`
-- **最近已验收批次**：Batch 12 / Web UI 正式前端升级与后端只读观测补齐（工作区未提交，基线 `21b71bc`，归档见 [batch-12-web-ui.md](archive/batch-12-web-ui.md)）
-- **最近有记录的完整回归**：`Batch 12` 返工（无 `PYTHONPATH`，基线 `21b71bc` 未提交）：`apps/web_ui` `npm run build` 53 模块 0 错误；unit + integration 230 passed；M4 `smoke` PASS（双机 `missed=0`）；独立真实后端 + `vite preview` + Headless Chrome CDP 联调通过；`git diff --check` 零告警
-- **当前阶段**：阶段 5 · 真机接入（T01–T32、D09 教程与 Batch 12 正式前端升级均已验收，仅剩现场 `T33`/`T34` 及可选服务端 SSH 部署通道）
-- **当前批次**：待派单（可选：安全关键服务端 SSH/rsync 部署通道批次，或按 D09 推进现场 `T33`/`T34`）
+- **最近已验收批次**：Batch 17 / 全系统审计第五批（最终收尾）`A35`–`A36`、`A40`–`A47`（工作区未提交，基线 `5988f0f`，归档见 [batch-17-A35-A36-A40-A47.md](archive/batch-17-A35-A36-A40-A47.md)）
+- **最近有记录的完整回归**：`Batch 17` 验收（基线 `5988f0f` 未提交）：unit + integration **295 passed**（138.70s，较审计起点新增 61 个安全与边界用例）；Gemini 独立复跑目标后端/SDK 测试 **134 passed**（50.74s）；`apps/web_ui` `tsc --noEmit` + `vite build` 55 模块 0 错误；M4 `smoke` **PASS**（双机 `missed=0`）；M4 `faults` **PASS 3/3**（Batch 15 复跑，核心传输未再改）；`git diff --check` 零告警
+- **当前阶段**：阶段 5 · 真机接入（全系统审计 47/47 项缺陷经 Batch 13–17 已全部验收清零，清单见 [system-audit-2026-12.md](../system-audit-2026-12.md)；仅剩现场 `T33`/`T34` 及可选服务端 SSH 部署通道）
+- **当前批次**：待派单（建议先统一提交当前工作区 `manual_control` + Batch 13–17 全部已验收改动，随后依 [real-drone-onboarding.md](../guides/real-drone-onboarding.md) 推进现场 `T33`/`T34`）
 - **真机驱动基线（D09）**：`the-ninth-moon/drone_ws` — ROS 1 `master · v2.1-ros1` + ROS 2 `ros2-humble · v2.1-ros2`（按路线 A，节点 4 仿真收口后于节点 5 一并引入本仓库独立隔离目录，配套 ROS 1/2 Bridge 与小白接入教程）
 - **排除范围**：不引入 `drone_server` UDP v2.1 与 `sim_uav`；不改 `docs/m4_experiments/` 历史报告；本批不在 Ground 端开放服务端 SSH/shell 执行接口
 
 ## 设计与交接
 
-[本地规格索引](../specs/README.md) · [冻结决策](DECISIONS.md) · [当前任务及状态](HANDOFF.md)。日常按派单定位本地章节，不调用 Notion MCP。
+[本地规格索引](../specs/README.md) · [冻结决策](DECISIONS.md) · [全系统审计清单](../system-audit-2026-12.md) · [当前任务及状态](HANDOFF.md)。日常按派单定位本地章节，不调用 Notion MCP。
 
 ## T01–T34 进度总表（明细见 `docs/phase-0-audit.md`）
 
@@ -59,4 +59,4 @@
 - [ ] `T34` P2 双机联合实飞验收（`FLY`）
 
 ## 下一步
-- `Batch 12` 已验收通过并归档（当前改动尚未提交）。建议先提交 `Batch 12` 工作区改动；随后可在本地启动 `swarm_ground` + 仿真 `swarm_agent` + `apps/web_ui` 实操体验新版前端，按需决定是否另开安全关键批次接入服务端真实 SSH/rsync 部署通道，或依 [real-drone-onboarding.md](../guides/real-drone-onboarding.md) 推进现场 `T33`（Linux PX4 SITL 与拆桨台架验收）和 `T34`（双机联合实飞验收）。
+- 全系统深度审计全部 **47/47** 项缺陷（14 P0 + 22 P1 + 11 P2）经 **Batch 13–17** 五个批次均已独立验收通过并归档（`HANDOFF.md` 已重置为 `DRAFT`）。建议先对当前工作区做一次规整提交（含单机手动控制 `manual_control` 与 Batch 13–17 审计修复，注意核对 `configs/*.yaml` 已被 `.gitignore` 排除、不提交真实凭据），随后按 [real-drone-onboarding.md](../guides/real-drone-onboarding.md) 推进现场 `T33`（Linux PX4 SITL 与拆桨台架验收）及 `T34`（双机联合实飞验收）。

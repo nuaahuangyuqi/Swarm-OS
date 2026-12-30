@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { eligible, running, type Geo, type Config } from './api/client'
+import { useEffect, useRef, useState } from 'react'
+import { canRestResume, eligible, running, type Geo, type Config } from './api/client'
 import { useGround } from './api/useGround'
 import { adaptScene, poseOf } from './map/adaptScene'
 import MapSurface, { makeRegistry } from './map/MapSurface'
@@ -7,6 +7,7 @@ import type { Basemap, CameraInfo, Geometry, ViewMode } from './map/types'
 import TopBar from './components/TopBar'
 import NetworkWorkspace from './components/NetworkWorkspace'
 import FleetDock from './components/FleetDock'
+import ManualControl from './components/ManualControl'
 import AgentInspector from './components/AgentInspector'
 import MissionDrawer from './components/MissionDrawer'
 import ServicesDrawer from './components/ServicesDrawer'
@@ -18,8 +19,8 @@ import { patrolId } from './components/mission'
 import DeviceModal from './components/DeviceModal'
 import Deploy from './components/Deploy'
 
-const panels = ['任务中心', '服务与算法包', '事件日志', '组网', '机载部署', 'AI 对话历史']
-const railLabels = ['任务', '包库', '日志', '组网', '部署', 'AI']
+const panels = ['任务中心', '服务与算法包', '事件日志', '组网', '机载部署', 'AI 对话历史', '单机控制']
+const railLabels = ['任务', '包库', '日志', '组网', '部署', 'AI', '单机']
 const icons = [
   'M5 3l14 9-14 9z',
   'M12 2l9 5-9 5-9-5z M3 12l9 5 9-5 M3 17l9 5 9-5',
@@ -27,6 +28,7 @@ const icons = [
   'M10.8 7.2 6.2 15.8M13.2 7.2l4.6 8.6M7.5 18h9',
   'M4 14v6h16v-6M12 16V3m-6 6 6-6 6 6',
   'M12 2l3 7 7 3-7 3-3 7-3-7-7-3 7-3z',
+  'M12 2v5m0 10v5M2 12h5m10 0h5M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0M11 12h2',
 ]
 export default function App({ config, connect }: { config: Config; connect: (c: Config) => void }) {
   const g = useGround(config),
@@ -37,6 +39,9 @@ export default function App({ config, connect }: { config: Config; connect: (c: 
   const [theme, setTheme] = useState<'dark' | 'light'>('dark')
   const [camera, setCamera] = useState<CameraInfo>()
   const [drawer, open] = useState(-1)
+  const manual = drawer === 6
+  const [locked, lock] = useState(false)
+  const stopManual = useRef<(() => void) | null>(null)
   const fullWorkspace = drawer === 3 || drawer === 4
   const [device, showDevice] = useState(false)
   const [deployId, setDeployId] = useState('')
@@ -83,13 +88,20 @@ export default function App({ config, connect }: { config: Config; connect: (c: 
     } else if (drawer === 5) open(-1)
     show(value)
   }
-  function panel(i: number) {
+  function single(id: string) {
+    panel(6, id)
+  }
+  function panel(i: number, targetId?: string) {
+    if (locked) return g.notify('请先释放单机控制权')
     setFocus(false)
     open(i)
     setMenu(undefined)
     if (d.draft) d.cancel()
     show(i === 5)
-    if (i >= 3) {
+    if (i === 6) {
+      const id = targetId || agent?.agent_id || g.agents.find(eligible)?.agent_id || g.agents[0]?.agent_id
+      if (id) select(id)
+    } else if (i >= 3) {
       setSelected(null)
       setFollow(null)
     }
@@ -100,11 +112,11 @@ export default function App({ config, connect }: { config: Config; connect: (c: 
     setMembers(ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id])
   }
   function select(id: string | null) {
+    if (locked) return
     setSelected(id)
     setMenu(undefined)
     setFollow(null)
     if (!id) return
-    if (fullWorkspace) open(-1)
     setFocus(false)
     const pose = poseOf(agents[id]?.telemetry)
     if (pose) registry.active?.flyTo(pose)
@@ -135,57 +147,63 @@ export default function App({ config, connect }: { config: Config; connect: (c: 
     if (fullWorkspace) open(-1)
     setFocus(!focus)
   }
-  useEffect(() => {
-    function key(e: KeyboardEvent) {
-      if (e.repeat || e.isComposing || document.querySelector('[role="dialog"]')) return
-      if (e.key === 'Escape') {
-        if (palette) assistant(false)
-        else if (fullWorkspace) open(-1)
-        else if (menu) setMenu(undefined)
-        else if (d.draft) end(false)
-        else if (focus) setFocus(false)
-        else if (selected) select(null)
-        else open(-1)
-        return
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault()
-        if (!d.draft) assistant(!palette)
-        return
-      }
-      if (
-        e.metaKey ||
-        e.ctrlKey ||
-        (e.target as HTMLElement).matches('input:not([type=checkbox]),select,textarea')
-      )
-        return
-      if (d.draft && e.key === 'Enter') {
-        e.preventDefault()
-        end(true)
-        return
-      }
-      const index = Number(e.key) - 1
-      if (index >= 0 && index < panels.length) panel(drawer === index ? -1 : index)
-      else if (e.key.toLowerCase() === 'f') fit()
-      else if (e.key === ' ' && !(e.target instanceof HTMLButtonElement)) {
-        e.preventDefault()
-        toggleFocus()
-      }
+  const keyHandler = useRef<(e: KeyboardEvent) => void>()
+  keyHandler.current = (e) => {
+    if (e.repeat || e.isComposing || document.querySelector('[role="dialog"]')) return
+    if (manual) {
+      if (e.key === 'Escape') panel(-1)
+      return
     }
+    if (e.key === 'Escape') {
+      if (palette) assistant(false)
+      else if (fullWorkspace) open(-1)
+      else if (menu) setMenu(undefined)
+      else if (d.draft) end(false)
+      else if (focus) setFocus(false)
+      else if (selected) select(null)
+      else open(-1)
+      return
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault()
+      if (!d.draft) assistant(!palette)
+      return
+    }
+    if (
+      e.metaKey ||
+      e.ctrlKey ||
+      (e.target as HTMLElement).matches('input:not([type=checkbox]),select,textarea')
+    )
+      return
+    if (d.draft && e.key === 'Enter') {
+      e.preventDefault()
+      end(true)
+      return
+    }
+    const index = Number(e.key) - 1
+    if (index >= 0 && index < panels.length) panel(drawer === index ? -1 : index)
+    else if (e.key.toLowerCase() === 'f') fit()
+    else if (e.key === ' ' && !(e.target instanceof HTMLButtonElement)) {
+      e.preventDefault()
+      toggleFocus()
+    }
+  }
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => keyHandler.current?.(e)
     window.addEventListener('keydown', key)
     return () => window.removeEventListener('keydown', key)
-  })
+  }, [])
   const group = drawer === 0 && !board ? ids : running(g.run) ? Object.keys(g.run!.participants) : []
   // 编排时隐藏已结束任务的图层，避免将旧航线误认为本次草案。
   const composing = (drawer === 0 && !board) || !!d.draft
   const scene = adaptScene(
-    composing && !running(g.run) ? { ...g.state, current_main_run: null } : g.state,
+    manual || (composing && !running(g.run)) ? { ...g.state, current_main_run: null } : g.state,
     g.tracks,
     selected,
     follow,
     theme,
     d.preview,
-    composing || !g.run ? d.saved : null,
+    !manual && (composing || !g.run) ? d.saved : null,
     group,
   )
   if (ai && d.saved) {
@@ -228,19 +246,25 @@ export default function App({ config, connect }: { config: Config; connect: (c: 
             if (d.draft) end(true)
           },
           onSelectEntity: (_, id, shift) => {
+            if (manual) return id && select(id)
             if (shift && id) {
               panel(0)
               setBoard(false)
               toggle(id)
-            } else select(id)
+            } else {
+              if (fullWorkspace && id) open(-1)
+              select(id)
+            }
           },
-          onContextMenu: (_, x, y, id) => setMenu(id ? { id, x, y } : undefined),
+          onContextMenu: (_, x, y, id) => setMenu(!manual && id ? { id, x, y } : undefined),
         }}
       />
       <TopBar
         g={g}
+        locked={locked}
+        stopManual={() => stopManual.current?.()}
         config={config}
-        connect={connect}
+        connect={locked ? () => g.notify('请先释放控制权') : connect}
         theme={theme}
         toggleTheme={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
         mission={() => {
@@ -272,7 +296,15 @@ export default function App({ config, connect }: { config: Config; connect: (c: 
                 <span>{railLabels[i]}</span>
               </button>
             ))}
-            <button aria-label="接入新设备" title="接入新设备" onClick={() => showDevice(true)}>
+            <button
+              aria-label="接入新设备"
+              title="接入新设备"
+              disabled={locked}
+              onClick={() => {
+                stopManual.current?.()
+                showDevice(true)
+              }}
+            >
               ＋
             </button>
           </nav>
@@ -281,6 +313,7 @@ export default function App({ config, connect }: { config: Config; connect: (c: 
           {drawer === 3 && (
             <NetworkWorkspace
               g={g}
+              single={single}
               deploy={(id) => {
                 setDeployId(id)
                 panel(4)
@@ -327,7 +360,16 @@ export default function App({ config, connect }: { config: Config; connect: (c: 
               )}
             </aside>
           )}
-          {agent && (
+          {manual && (
+            <ManualControl
+              key={selected}
+              {...{ g, config, agent, select, locked, lock, mode, switchMode, stopManual }}
+              following={!!selected && selected === follow}
+              follow={() => setFollow(follow ? null : selected)}
+              close={() => panel(-1)}
+            />
+          )}
+          {!manual && agent && (
             <aside className="glass right">
               <h2>
                 {selected}
@@ -339,6 +381,7 @@ export default function App({ config, connect }: { config: Config; connect: (c: 
                 a={agent}
                 following={follow === selected}
                 follow={() => setFollow(follow ? null : selected)}
+                single={() => single(agent.agent_id)}
                 compose={() => {
                   setMembers([agent.agent_id])
                   panel(0)
@@ -347,7 +390,7 @@ export default function App({ config, connect }: { config: Config; connect: (c: 
               />
             </aside>
           )}
-          {!fullWorkspace && !agent && (
+          {!manual && !fullWorkspace && !agent && (
             <div className="maptools glass">
               {mode === '3d' && (
                 <select
@@ -379,7 +422,7 @@ export default function App({ config, connect }: { config: Config; connect: (c: 
         </>
       )}
       {d.draft && <Drawing d={d} finish={() => end(true)} cancel={() => end(false)} />}
-      {!fullWorkspace && (
+      {!manual && !fullWorkspace && (
         <FleetDock
           {...{ g, selected, select, mode, switchMode, fit, focus }}
           draw={() => draw()}
@@ -411,7 +454,7 @@ export default function App({ config, connect }: { config: Config; connect: (c: 
           >
             HOLD
           </button>
-          {agents[menu.id]?.control_state === 'HOLDING' && eligible(agents[menu.id]) && (
+          {agents[menu.id] && canRestResume(g.run, agents[menu.id]) && (
             <button
               onClick={() => {
                 g.resume(menu.id)
@@ -425,7 +468,7 @@ export default function App({ config, connect }: { config: Config; connect: (c: 
       )}
       <Assistant
         history={drawer === 5}
-        hidden={fullWorkspace || focus || !!d.draft}
+        hidden={manual || fullWorkspace || focus || !!d.draft}
         expanded={palette}
         toggle={assistant}
         agents={g.agents}

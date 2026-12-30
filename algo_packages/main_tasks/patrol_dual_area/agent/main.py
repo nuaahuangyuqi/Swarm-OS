@@ -22,7 +22,7 @@ async def patrol(sdk, task):
         while not waiter.done() and not sdk.is_stopping:
             obs = sdk.capability.latest(TAG, max_age_s=0.5)
             if obs and obs.updated_at_ms != last:
-                count += len(obs.value["detections"])
+                count += len(obs.value.get("detections") or [])
                 last = obs.updated_at_ms
             await sdk.report_progress("patrolling", message=f"检测次数 {count}")
             await sdk.sleep(0.1)
@@ -37,16 +37,21 @@ async def execute(sdk, task):
     if not await completed(sdk, await uav.arm(), 10):
         return False, 0, False
     takeoff = await uav.takeoff(task["alt_rel_m"])
-    if not await completed(sdk, takeoff, 30):
-        # 明确拒执且遥测确认仍在地面，解除本次解锁。未知交付不盲目补发。
+    if takeoff.outcome != "ACCEPTED":
         if takeoff.outcome == "REJECTED" and not sdk.is_stopping:
             sample = await sdk.get_telemetry()
             if sample and not sample.in_air:
                 await completed(sdk, await uav.disarm(), 5)
         return False, 0, False
-    ok, count = await patrol(sdk, task)
-    # 航点失败也要尝试降落。停止后不再发起新动作。
-    landed = not sdk.is_stopping and await completed(sdk, await uav.land(), 30)
+    ok, count, landed = False, 0, False
+    try:
+        if await completed(sdk, takeoff, 60):
+            ok, count = await patrol(sdk, task)
+    finally:
+        if not sdk.is_stopping:
+            sample = await sdk.get_telemetry()
+            if sample and sample.in_air and not sdk.is_stopping:
+                landed = await completed(sdk, await uav.land(), 30)
     return ok and landed, count, landed
 
 

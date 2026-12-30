@@ -23,8 +23,11 @@ class Capability:
         previous = self.cache.get(data.tag)
         if previous and previous[0] == data:
             return
-        age = max(0, time.time() - data.updated_at_ms / 1000)
-        self.cache[data.tag] = data, time.monotonic() - age
+        received = time.monotonic()
+        age = time.time() - data.updated_at_ms / 1000
+        # 墙钟回拨或时间戳早于本机单调时钟起点时，保留数据但不保证新鲜度。
+        sampled = received - age if 0 <= age <= received else None
+        self.cache[data.tag] = data, sampled
         self._wake(data.tag)
 
     def _wake(self, tag):
@@ -38,7 +41,9 @@ class Capability:
 
     def latest(self, tag, max_age_s=None) -> CapabilityData | None:
         entry = self.cache.get(tag)
-        if entry is None or (max_age_s is not None and time.monotonic() - entry[1] > max_age_s):
+        if entry is None:
+            return None
+        if max_age_s is not None and (entry[1] is None or time.monotonic() - entry[1] > max_age_s):
             return None
         return entry[0].model_copy(deep=True)
 

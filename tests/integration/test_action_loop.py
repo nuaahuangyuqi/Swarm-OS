@@ -74,7 +74,8 @@ def test_action_paths(monkeypatch):
                 result = await sdk.uav(A).arm()
                 assert result.outcome == outcome
                 request.assert_awaited_once()
-                assert (await sdk.control.wait_done(result.cmd_id)).wait_reason == "UNKNOWN_CMD_ID"
+                wait = await sdk.control.wait_done(result.cmd_id, timeout=0.01)
+                assert wait.wait_reason == ("UNKNOWN_CMD_ID" if outcome == "NOT_SENT" else "WAIT_TIMEOUT")
             local_seq = agent.local_seq[run.run_id, A, A]
             body = dict(cmd_id=uid("cmd"), capability="control.basic", action="arm")
             for _ in range(2):

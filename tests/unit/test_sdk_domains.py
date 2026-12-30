@@ -184,7 +184,8 @@ def test_two_origins_and_velocity_frames():
         assert adapter.sample("s", 1).z_up_m == 2 + offset.dz_m
         assert send(adapter, "position", point, z_mode="SWARM_ENU")
         assert adapter.z == 8 - offset.dz_m
-        assert not send(adapter, "position", point, frame="BODY_FLU")
+        with pytest.raises(ValueError, match="位置流只支持 ENU"):
+            send(adapter, "position", point, frame="BODY_FLU")
         adapter.common_height = False
         assert adapter.sample("s", 2).z_up_m is None
         assert not send(adapter, "position", point, z_mode="SWARM_ENU")
@@ -194,3 +195,59 @@ def test_two_origins_and_velocity_frames():
         assert send(adapter, "velocity", velocity) and adapter.velocity == (1, 0, 0)
         assert send(adapter, "velocity", velocity, frame="BODY_FLU")
         assert adapter.velocity == pytest.approx((math.cos(offset.dyaw_rad), math.sin(offset.dyaw_rad), 0))
+
+
+def test_late_status_and_malformed_events(monkeypatch):
+    from swarm_common.models import ControlStatus
+
+    async def scenario():
+        async def control(msg):
+            await local.control_result(msg, "TIMEOUT_UNKNOWN")
+
+        local = LocalHost(A, None, lambda *_: None, lambda *_: None, on_control=control)
+        async with local.listen(), AsyncExitStack() as stack:
+            sdk = await connect_sdk(stack, monkeypatch, local, "r")
+            await local.event("r", "CAPABILITY_LOST", None)
+            await local.event("r", "PARTICIPANT_STATE_CHANGED", {"status": "LOST"})
+            result = await sdk.control.call("control.basic", "hold")
+            assert result.outcome == "TIMEOUT_UNKNOWN" and sdk.events.empty()
+            status = ControlStatus(cmd_id=result.cmd_id, run_id="r", status="SUCCEEDED", updated_at_ms=1)
+            await local.send("r", "control.status", status.model_dump())
+            assert (await sdk.control.wait_done(result.cmd_id)).succeeded
+            sdk.stop_event.set()
+            assert (await sdk.comm.send(B, {}, delivery="RELIABLE")).outcome == "NOT_SENT"
+            assert not sdk.comm.sender.seq
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+def test_reader_failure_preserves_body_exception(monkeypatch):
+    async def scenario():
+        local = LocalHost(A, None, lambda *_: None, lambda *_: None)
+        async with local.listen():
+            with pytest.raises(RuntimeError, match="business"):
+                async with AsyncExitStack() as stack:
+                    sdk = await connect_sdk(stack, monkeypatch, local, "r")
+                    await local.clients["r"].send("bad frame")
+                    await sdk.stop_event.wait()
+                    raise RuntimeError("business")
+
+    asyncio.run(asyncio.wait_for(scenario(), 3))
+
+
+def test_capability_clock_rollback(monkeypatch):
+    from swarm_comm.local import CapabilityData
+    from swarm_sdk.capability import Capability
+
+    cap = Capability(None)
+    tag = "vision.test"
+    data = CapabilityData(tag=tag, value={}, updated_at_ms=100000)
+    monkeypatch.setattr(time, "time", lambda: 110)
+    cap.update(data)
+    monkeypatch.setattr(time, "time", lambda: 90)
+    cap.update(data)
+    assert cap.latest(tag, 1) is None
+    cap.update(data.model_copy(update={"updated_at_ms": 101000}))
+    assert cap.latest(tag) and cap.latest(tag, 1) is None
+    cap.update(data.model_copy(update={"updated_at_ms": 89900}))
+    assert cap.latest(tag, 1)

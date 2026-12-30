@@ -53,7 +53,8 @@ def aggregate_effective_capabilities(
     for package, tags in active_primitives:
         for tag in tags:
             if tag.startswith("control."):
-                if tag in capabilities and providers.get(tag) != package:
+                if (tag in capabilities and providers.get(tag) != package
+                        and (tag in providers or not tag.startswith("control.l1_"))):
                     raise ValueError(f"{tag} 存在多个激活提供者")
                 providers[tag] = package
             capabilities.add(tag)

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   client,
+  GroundError,
   eventAgent,
   type Agent,
   type LogEvent,
@@ -233,15 +234,13 @@ export function useGround(config: Config) {
       if (status === 'TIMEOUT_UNKNOWN') warn((prev) => [...new Set([...prev, id])])
       if (reply.status === 'FAILED') throw new Error('任务或服务启动失败，请查看执行看板和事件日志')
       if (reply.error_code || ['NOT_SENT', 'REJECTED', 'TIMEOUT_UNKNOWN'].includes(status ?? '')) {
-        throw new Error(
-          reply.error_code === 5001
-            ? '5001 · 请在任务结束且设备落地后切换原语'
-            : [status, reply.error_code, reply.message].filter(Boolean).join(' · '),
-        )
+        throw new Error([status, reply.error_code, reply.message].filter(Boolean).join(' · '))
       }
       return true
     } catch (error) {
-      notify(id + ' ' + String(error))
+      const primitiveBusy = error instanceof GroundError && error.body.error_code === 5001 &&
+        error.path.endsWith('/primitives')
+      notify(id + ' ' + (primitiveBusy ? '5001 · 请在任务结束且设备落地后切换原语' : String(error)))
       return false
     } finally {
       await reload.current()

@@ -1,6 +1,7 @@
 """所有授权状态变化均在 Agent 事件循环上完成，不跨设备 IO 持锁。"""
 import asyncio
 import logging
+import sys
 import time
 from time import monotonic
 
@@ -38,6 +39,7 @@ class MotionArbitrator:
         self.clear_holding = None
         self.link_lost = False
         self.disconnected_since = None
+        self._emergency_revoke = False
 
     @property
     def safety_fault(self):
@@ -79,13 +81,22 @@ class MotionArbitrator:
         self.source = self.stream_plugin = self.last_stream = None
         return self.motion_token
 
+    def _release(self):
+        # PX4 的 hold/land 服务内置停流，其他适配器仍需先释放控制。
+        if self._emergency_revoke and hasattr(self.adapter, "prepare_emergency"):
+            self.adapter.prepare_emergency()
+        else:
+            self.adapter.release_control()
+
     def revoked(self, run_id):
         self._interrupt()
-        self.adapter.release_control()
+        self._release()
         self.epoch += 1
         self.state = "IDLE"
 
     def detach(self, reason):
+        if reason == "FAILSAFE" and self.current and not self.starting:
+            self.finish(self.motion_token, "FAILED", "飞控保护已触发")
         run = self.schedule.active
         self.schedule.revoke(run)
         self._state("DETACHED", run, reason)
@@ -273,19 +284,47 @@ class MotionArbitrator:
         action, params = cmd.action, cmd.params
         height = params.get("alt_rel_m", params.get("altitude_rel_m", params.get("altitude_m", 2)))
         deadline = monotonic() + (60 if action in ("takeoff", "land") else 1)
-        while self.is_valid(token):
+        profile = self.adapter.device_profile
+        px4_sim = profile and profile.source_type == "sim" and profile.adapter_type == "px4_bridge"
+        hold_since = last_sample = None
+        while token == self.motion_token and self.current is cmd:
             sample = self.get_telemetry()
             health = sample.flight_health
             phase = health.flight_phase if health else None
             if health and health.failsafe:
                 self.finish(token, "FAILED", "飞控保护已触发")
                 return
+            if not self.adapter.device_connected:
+                hold_since = last_sample = None
+                await asyncio.sleep(0.02)
+                continue
+            if not self.is_valid(token):
+                break
             if action == "takeoff":
-                done = (sample.in_air and (not phase or phase == "airborne")
-                        and abs(sample.rel_alt_m - height) <= 0.1)
+                airborne = sample.in_air and (not phase or phase == "airborne")
+                error = abs(sample.rel_alt_m - height)
+                done = airborne and error <= getattr(self.adapter, "takeoff_tolerance", 0.1)
+                # SITL 到达高度容差后可能提前转入 HOLD。只用连续的新遥测确认稳定悬停。
+                if (px4_sim and not done and airborne and phase == "airborne" and sample.armed
+                        and health.landed is False and health.local_position_ok is not False
+                        and self.adapter.in_safe_hold and not self.safety_fault
+                        and abs(sample.enu_vel.get("vz_u_mps", float("inf"))) <= 0.15):
+                    key = sample.session_id, sample.sample_seq
+                    if key != last_sample:
+                        now = monotonic()
+                        if last_sample is None or last_sample[0] != key[0]:
+                            hold_since = now
+                        last_sample = key
+                        if now - hold_since >= 2:
+                            detail = f"目标 {height:.2f} m，稳定悬停 {sample.rel_alt_m:.2f} m"
+                            self.finish(token, "FAILED", f"起飞高度偏差超限，{detail}")
+                            return
+                else:
+                    hold_since = last_sample = None
             elif action == "land":
-                done = (not sample.in_air and (not phase or phase == "ground")
-                        and (not health or health.landed is not False) and abs(sample.rel_alt_m) <= 0.1)
+                landed = health.landed if health else None
+                done = (not sample.in_air and (not phase or phase == "ground") and landed is not False
+                        and ((phase == "ground" and landed is True) or abs(sample.rel_alt_m) <= 0.1))
             elif action == "hold":
                 done = self.adapter.in_safe_hold
             else:
@@ -337,8 +376,42 @@ class MotionArbitrator:
             return False
         return self.adapter.send_stream(frame)
 
+    def _can_stream(self, frame):
+        # 预检不产生输出，拒帧不能撤销旧动作或改变控制源。
+        if not self._supported(frame):
+            return False
+        tag = self._stream_tag(frame)
+        if tag not in self.adapter.hardware_capabilities and not self.store.provider(tag):
+            return False
+        if frame.mode in ("velocity", "position"):
+            if not self.adapter.armed or frame.frame not in ("BODY_FLU", "ENU"):
+                return False
+            check = getattr(self.adapter, "can_stream", None)
+            if check and frame.mode == "velocity":
+                if not check(frame):
+                    return False
+            else:
+                p = frame.payload
+                if frame.mode == "position":
+                    keys = ("x_e_m", "y_n_m", "z_rel_m" if frame.z_mode == "REL_HOME" else "z_up_m")
+                elif "vx_mps" in p:
+                    keys = ("vx_mps", "vy_mps", "vz_mps")
+                elif frame.frame == "BODY_FLU":
+                    keys = ("vx_f_mps", "vy_l_mps", "vz_u_mps")
+                else:
+                    keys = ("vx_e_mps", "vy_n_mps", "vz_u_mps")
+                values = [p.get(k) for k in keys] + [p.get("yaw_rate_radps", 0)]
+                if not all(type(n) in (int, float) and abs(n) <= sys.float_info.max for n in values):
+                    return False
+                if frame.mode == "position":
+                    offset = getattr(self.adapter, "offset", None)
+                    ground = offset.dz_m if offset and frame.z_mode == "SWARM_ENU" else 0
+                    if values[2] < ground:
+                        return False
+        return True
+
     def stream(self, frame: Stream):
-        if self.check(frame.run_id, frame.context_epoch) or not self._supported(frame):
+        if self.check(frame.run_id, frame.context_epoch) or not self._can_stream(frame):
             return False
         source = f"stream:{frame.mode}"
         if self.source != source:
@@ -347,25 +420,30 @@ class MotionArbitrator:
         try:
             accepted = self._route(frame, self.motion_token)
         except (KeyError, ValueError, TypeError):
-            return False
+            accepted = False
         except Exception:
             logging.exception("流原语执行失败")
             self._protect()
             return False
         if accepted:
             self.last_stream = monotonic()
+        elif self.last_stream is None:
+            self.source = None
         return accepted
 
-    async def hold(self, reason):
+    async def hold(self, reason, detail=None):
         if self.state == "ACTIVE":
-            await self.confirm_hold(self.begin_hold(reason))
+            await self.confirm_hold(self.begin_hold(reason, detail))
 
-    def begin_hold(self, reason):
+    def begin_hold(self, reason, detail=None):
         # 进程退出回调中同步封锁旧动作，再异步等待设备确认。
         token = self._interrupt()
         self._state("HOLDING", self.schedule.active, reason)
         self.hold_feedback = "SENT"
-        self.notify(reason, "ERROR" if reason == "PRIMITIVE_FAILED" else "WARN")
+        if detail:
+            self.notify(reason, "WARN", self.schedule.active, detail)
+        else:
+            self.notify(reason, "ERROR" if reason == "PRIMITIVE_FAILED" else "WARN")
         return token
 
     async def confirm_hold(self, token):
@@ -406,7 +484,8 @@ class MotionArbitrator:
             now = monotonic()
             if self.disconnected_since is None:
                 self.disconnected_since = now
-                self._interrupt()
+                if not (self.current and self.current.capability == "control.basic" and not self.starting):
+                    self._interrupt()
             elif now - self.disconnected_since > 1.5:
                 self.detach("DEVICE_DISCONNECTED")
             return
@@ -419,24 +498,33 @@ class MotionArbitrator:
             return
         elif self.link_lost:
             await self.hold("LINK_LOST")
-        elif stale_stream or (self.last_stream is not None and monotonic() - self.last_stream > 0.5):
-            await self.hold("STREAM_STALE")
+        elif stale_stream:
+            await self.hold("STREAM_STALE", {"reason": "速度帧未通过时效校验"})
+        elif self.last_stream is not None and monotonic() - self.last_stream > 0.5:
+            await self.hold("STREAM_STALE", {"reason": "连续超过 500 ms 未接受速度帧",
+                                             "gap_ms": round((monotonic() - self.last_stream) * 1000)})
 
     async def emergency(self, request):
         if self.schedule.starting and self.schedule.starting not in self.schedule.ended_runs:
             self.schedule.mark_ended(self.schedule.starting)
         run = self.schedule.active
         started = time.monotonic_ns()
-        if not self.schedule.revoke(run):
-            self._interrupt()
-            self.adapter.release_control()
+        # revoke 同步回调 revoked；紧急动作自身负责退出 Offboard。
+        pilot = bool(run and self.adapter.takeover_seen)
+        self._emergency_revoke = True
+        try:
+            if not self.schedule.revoke(run):
+                self._interrupt()
+                self._release()
+        finally:
+            self._emergency_revoke = False
         self._state("DETACHED", run, "EMERGENCY_TRIGGERED")
         self.notify("EMERGENCY_TRIGGERED", "CRITICAL", run,
                     dict(cmd_id=request.cmd_id, revoke_ms=(time.monotonic_ns() - started) / 1e6))
         action = self.adapter.emergency_land if request.action == "land" else self.adapter.emergency_hold
         try:
             async with asyncio.timeout(1):
-                accepted = await action()
+                accepted = not pilot and await action()
         except TimeoutError as exc:
             self.notify("EMERGENCY_TIMEOUT", "CRITICAL", run)
             raise EmergencyTimeout() from exc

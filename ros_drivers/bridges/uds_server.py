@@ -23,6 +23,7 @@ def xyz(point):
 class Telemetry:
     def __init__(self):
         self.vehicle = None
+        self.updated = {}
         self.odom = dict(valid=False, pos_enu=[0]*3, vel_enu=[0]*3, quat_wxyz=[1, 0, 0, 0])
         self.gps = dict(valid=False, lat_deg=0, lon_deg=0, alt_amsl_m=0)
         self.battery = dict(valid=False, percentage=0)
@@ -31,34 +32,48 @@ class Telemetry:
         if not math.isfinite(msg.relative_altitude_m):
             logging.warning("忽略非有限高度的 ROS 状态")
             return
+        if not msg.connected:
+            self.updated.clear()
         self.vehicle = time.monotonic(), {key: getattr(msg, key) for key in VEHICLE_FIELDS}
 
     def odometry(self, msg):
         pose = msg.pose.pose
         q = pose.orientation
         pos, vel, quat = xyz(pose.position), xyz(msg.twist.twist.linear), [q.w, q.x, q.y, q.z]
-        if not all(map(math.isfinite, pos + vel + quat)):
+        if not all(map(math.isfinite, pos + vel + quat)) or math.hypot(*quat) <= 1e-6:
             self.odom = dict(self.odom, valid=False)
             return
+        self.updated["odom"] = time.monotonic()
         self.odom = dict(valid=True, pos_enu=pos, vel_enu=vel, quat_wxyz=quat)
 
     def fix(self, msg):
         if msg.status.status < 0 or not all(map(math.isfinite, (msg.latitude, msg.longitude, msg.altitude))):
             self.gps = dict(self.gps, valid=False)
             return
+        self.updated["gps"] = time.monotonic()
         self.gps = dict(valid=True, lat_deg=msg.latitude, lon_deg=msg.longitude, alt_amsl_m=msg.altitude)
 
     def charge(self, msg):
         valid = 0 <= msg.percentage <= 1
+        self.updated["battery"] = time.monotonic()
         self.battery = dict(valid=valid, percentage=msg.percentage * 100 if valid else 0)
 
     def snapshot(self):
         if self.vehicle is None:
             return None
         received, vehicle = self.vehicle
-        return dict(type="state", ts_mono_ms=int(received * 1000), ros_state_fresh=time.monotonic()-received <= 1.5,
+        now = time.monotonic()
+        fresh = now - received <= 1.5
+
+        def sensor(name, data):
+            valid = (vehicle["connected"] and fresh and data["valid"]
+                     and now - self.updated.get(name, -math.inf) <= 1.5)
+            return dict(data, valid=valid)
+
+        return dict(type="state", ts_mono_ms=int(received * 1000), ros_state_fresh=fresh,
                     px4_connected=vehicle["connected"], vehicle_state=vehicle,
-                    odom=self.odom, gps=self.gps, battery=self.battery)
+                    odom=sensor("odom", self.odom), gps=sensor("gps", self.gps),
+                    battery=sensor("battery", self.battery))
 
 
 def valid_velocity(frame):
@@ -119,10 +134,29 @@ class BridgeServer:
         finally:
             self.lock.close()
 
-    @staticmethod
-    async def _send(writer, frame):
-        writer.write((json.dumps(frame, allow_nan=False) + "\n").encode())
-        await writer.drain()
+    async def _send(self, writer, frame):
+        async with self._write_lock:
+            writer.write((json.dumps(frame, allow_nan=False) + "\n").encode())
+            await writer.drain()
+
+    async def _stop_abandoned(self, entering):
+        frame = self.snapshot()
+        v = frame["vehicle_state"] if frame else {}
+        mode = v.get("flight_mode", "").upper().split(".")[-1]
+        if (not (entering or v.get("offboard") or mode == "OFFBOARD")
+                or mode in ("MANUAL", "ALTCTL", "POSCTL", "STABILIZED", "ACRO", "RATTITUDE", "LAND", "RETURN_TO_LAUNCH")
+                or v.get("flight_phase") == "landing" or (v.get("failsafe_known") and v.get("failsafe"))):
+            return
+        try:
+            self.velocity(dict(type="cmd_vel", frame_id="base_link", vx=0, vy=0, vz=0, yaw_rate=0))
+        except Exception:
+            logging.exception("断连归零失败")
+        try:
+            ok, message = await asyncio.wait_for(self.command("offboard_stop", {}), 9)
+            if not ok:
+                logging.error("断连退出 Offboard 被拒绝 %s", message)
+        except Exception:
+            logging.exception("断连退出 Offboard 失败")
 
     async def _push(self, writer):
         while True:
@@ -145,7 +179,9 @@ class BridgeServer:
         if self.client:
             self.client.cancel()
         self.client = asyncio.current_task()
+        self._write_lock = asyncio.Lock()
         jobs = set()
+        entering = False
 
         def finished(job):
             jobs.discard(job)
@@ -182,13 +218,18 @@ class BridgeServer:
                     if action not in ACTIONS or (action == "takeoff" and not valid):
                         await self._send(writer, dict(type="cmd_ack", req_id=key, accepted=False, message="invalid command"))
                     else:
+                        if action in ("offboard_start", "offboard_stop", "hold", "land"):
+                            entering = action == "offboard_start"
                         start(self._reply(writer, key, action, params))
         except (ConnectionError, ValueError) as exc:
             logging.warning("UDS 连接结束 %s", exc)
         finally:
-            if self.client is asyncio.current_task():
+            owner = self.client is asyncio.current_task()
+            if owner:
                 self.client = None
             writer.close()
             for job in jobs:
                 job.cancel()
+            if owner:
+                await self._stop_abandoned(entering)
             await asyncio.gather(*jobs, return_exceptions=True)

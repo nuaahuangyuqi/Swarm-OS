@@ -31,6 +31,10 @@ class Waypoint:
     async def start(self, cmd, motion_token, ctx):
         if cmd.action == "goto":
             mode = "REL_HOME" if "z_rel_m" in cmd.params else "SWARM_ENU"
+            height = "z_rel_m" if mode == "REL_HOME" else "z_up_m"
+            values = [cmd.params.get(key) for key in ("x_e_m", "y_n_m", height)]
+            if not all(type(v) in (int, float) and math.isfinite(v) for v in values) or values[2] < 0:
+                return False
             return ctx.send_stream("position", "ENU", cmd.params, motion_token, z_mode=mode)
         if cmd.action != "follow_waypoints":
             return False
